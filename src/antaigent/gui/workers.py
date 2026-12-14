@@ -19,7 +19,7 @@ from ..index.store import Store
 from ..index.summarize import summarize
 from ..index.watch import watch
 from ..llm.backend import Backend, open_backend
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ..projects import Registry, index_path
 from ..query.context import gather
 from ..query.retrieval import search
@@ -60,11 +60,12 @@ class Task(QThread):
             self.succeeded.emit(result)
 
 
-def _client(settings: Settings, *models: str) -> Backend:
-    """A client for the model backend, after checking it has `models`. Use it in a `with` block."""
+def _client(settings: Settings, *models: str | None) -> Backend:
+    """A client for the model backend, after checking it has `models` (None, for no
+    embedding model, is skipped). Use it in a `with` block."""
     client = open_backend(settings)
     try:
-        missing = client.missing(models)
+        missing = client.missing([m for m in models if m])
     except Exception:
         client.close()
         raise
@@ -77,10 +78,6 @@ def _client(settings: Settings, *models: str) -> Backend:
     return client
 
 
-def _embedder(settings: Settings, client: Backend) -> Embedder:
-    return Embedder(client, settings.embed_model, settings.embed_batch)
-
-
 def learn_job(settings: Settings, root: Path, full: bool = False):
     def run(task: Task):
         def progress(done: int, total: int, current: str) -> None:
@@ -88,9 +85,9 @@ def learn_job(settings: Settings, root: Path, full: bool = False):
                 raise Cancelled
             task.progress.emit(done, total, current)
 
-        with _client(settings, settings.embed_model) as client, Store(index_path(settings.home, root)) as store:
+        with _client(settings, settings.embedding) as client, Store(index_path(settings.home, root)) as store:
             report = learn(
-                root, store, _embedder(settings, client),
+                root, store, make_embedder(client, settings),
                 max_file_bytes=settings.max_file_bytes, max_pdf_bytes=settings.max_pdf_bytes,
                 chunk_chars=settings.chunk_chars, full=full, progress=progress,
             )
@@ -102,14 +99,14 @@ def learn_job(settings: Settings, root: Path, full: bool = False):
 
 def summarize_job(settings: Settings, root: Path):
     def run(task: Task):
-        with _client(settings, settings.embed_model, settings.summarizer) as client:
+        with _client(settings, settings.embedding, settings.summarizer) as client:
 
             def complete(messages: list[dict[str, str]]) -> str:
                 return client.complete(settings.summarizer, messages, think=settings.think)[0]
 
             with Store(index_path(settings.home, root)) as store:
                 return summarize(
-                    root.name, store, _embedder(settings, client), complete,
+                    root.name, store, make_embedder(client, settings), complete,
                     model=settings.summarizer,
                     progress=lambda done, total, current: task.progress.emit(done, total, current),
                     should_stop=lambda: task.stopping,
@@ -120,11 +117,16 @@ def summarize_job(settings: Settings, root: Path):
 
 def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tuple[str, str]], think: str):
     def run(task: Task):
-        with _client(settings, settings.embed_model, settings.chat_model) as client:
+        with _client(settings, settings.embedding, settings.chat_model) as client:
+
+            def complete(messages: list[dict[str, str]], max_tokens: int | None) -> str:
+                return client.complete(settings.chat_model, messages, think=settings.think, max_tokens=max_tokens)[0]
+
             with Store(index_path(settings.home, root)) as store:
                 context = gather(
-                    store, _embedder(settings, client), question,
+                    store, make_embedder(client, settings), question,
                     project=root.name, k=settings.top_k, context_chars=settings.context_chars, history=history,
+                    complete=complete,
                 )
             task.event.emit("context", context)
             if not context.hits:
@@ -143,8 +145,8 @@ def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tup
 
 def search_job(settings: Settings, root: Path, query: str, k: int):
     def run(task: Task):
-        with _client(settings, settings.embed_model) as client, Store(index_path(settings.home, root)) as store:
-            return search(store, _embedder(settings, client), query, k)
+        with _client(settings, settings.embedding) as client, Store(index_path(settings.home, root)) as store:
+            return search(store, make_embedder(client, settings), query, k)
 
     return run
 
@@ -152,7 +154,7 @@ def search_job(settings: Settings, root: Path, query: str, k: int):
 def status_job(settings: Settings):
     def run(task: Task):
         with open_backend(settings, timeout=10) as client:
-            missing = client.missing([settings.chat_model, settings.embed_model])
+            missing = client.missing([m for m in (settings.chat_model, settings.embedding) if m])
             return {
                 "version": client.version(),
                 "missing": missing,
@@ -173,7 +175,8 @@ def warm_up(settings: Settings) -> threading.Thread:
     def run() -> None:
         try:
             with open_backend(settings) as client:
-                client.embed(settings.embed_model, [])
+                if settings.embedding:
+                    client.embed(settings.embedding, [])
                 client.load(settings.chat_model)
         except Exception:  # only a head start: the question itself loads whatever is missing
             pass

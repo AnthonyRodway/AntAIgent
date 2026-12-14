@@ -14,7 +14,7 @@ from ..index.store import Store
 from ..index.summarize import summarize as summarize_project
 from ..index.watch import watch as watch_folder
 from ..llm.backend import ModelError
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ..projects import Registry, index_path
 from ._common import connect, console, fail
 from .summarize import make_completer
@@ -40,8 +40,8 @@ def watch(
     root = path or registry.resolve(None)
     if root is None:
         fail("No folders learned yet. Run: antai watch <folder>")
-    client = connect(settings, settings.embed_model, *([settings.summarizer] if summarize else []))
-    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
+    client = connect(settings, settings.embedding, *([settings.summarizer] if summarize else []))
+    embedder = make_embedder(client, settings)
     complete = make_completer(client, settings) if summarize else None
 
     def update() -> None:

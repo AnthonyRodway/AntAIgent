@@ -18,7 +18,7 @@ from ..config import Settings
 from ..index.summarize import SummaryReport
 from ..index.summarize import summarize as summarize_project
 from ..llm.backend import Backend
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ._common import ProjectOption, connect, console, fail, open_project, short
 
 
@@ -40,9 +40,9 @@ def summarize(
     Takes a few seconds per file the first time; after that only changed files and the
     folders above them are redone. `ask` uses the summaries for broad questions."""
     settings = Settings.from_env()
-    client = connect(settings, settings.embed_model, settings.summarizer)
+    client = connect(settings, settings.embedding, settings.summarizer)
     root, store = open_project(settings, path)
-    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
+    embedder = make_embedder(client, settings)
     console.print(f"Summarizing [bold]{escape(str(root))}[/] with {escape(settings.summarizer)}", highlight=False)
     progress = Progress(
         SpinnerColumn(), TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(),

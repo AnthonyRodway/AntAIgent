@@ -7,7 +7,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
-from ..config import Settings
+from ..config import NO_EMBEDDINGS, Settings
 from ..index.store import Store
 from ..llm.backend import Backend, ModelError, open_backend
 from ..projects import Registry, index_path
@@ -43,11 +43,12 @@ def short(path: str, width: int = 60) -> str:
     return path if len(path) <= width else "..." + path[-(width - 3):]
 
 
-def connect(settings: Settings, *models: str) -> Backend:
-    """A client for the configured model backend, after checking it has `models`."""
+def connect(settings: Settings, *models: str | None) -> Backend:
+    """A client for the configured model backend, after checking it has `models` (None,
+    for no embedding model, is skipped)."""
     try:
         client = open_backend(settings)
-        missing = client.missing(models)
+        missing = client.missing([m for m in models if m])
     except ModelError as exc:
         fail(str(exc))
     if missing:
@@ -70,10 +71,14 @@ def open_project(settings: Settings, path: Optional[Path], check_model: bool = T
     if check_model and index_model and index_model != settings.embed_model:
         store.close()
         fail(
-            f"This index was built with the embedding model {index_model}, but {settings.embed_model} is configured. "
+            f"This index was built with {_model(index_model)}, but {_model(settings.embed_model)} is configured. "
             f"Re-run learn, or set ANTAI_EMBED_MODEL={index_model}."
         )
     return root, store
+
+
+def _model(embed_model: str) -> str:
+    return "no embedding model (keyword search only)" if embed_model == NO_EMBEDDINGS else f"the embedding model {embed_model}"
 
 
 def installed_grammars() -> set[str]:

@@ -270,8 +270,9 @@ class Store:
     ) -> None:
         """Replace everything stored for one file in a single transaction.
 
-        The file's summary is dropped too, since it described the old content."""
-        if chunks and (embeddings is None or len(embeddings) != len(chunks)):
+        The file's summary is dropped too, since it described the old content. Without
+        `embeddings` (keyword search only) each chunk is stored with an empty vector."""
+        if embeddings is not None and len(embeddings) != len(chunks):
             raise ValueError("every chunk needs an embedding")
         with self.transaction():
             self._delete_chunks(record.path)
@@ -283,12 +284,12 @@ class Store:
                 "INSERT OR REPLACE INTO files (path, size, mtime, sha1, status, n_chunks, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (record.path, record.size, record.mtime, record.sha1, record.status, len(chunks), time.time()),
             )
-            for chunk, vector in zip(chunks, embeddings if embeddings is not None else []):
+            for i, chunk in enumerate(chunks):
                 symbols = ", ".join(chunk.symbols)
+                vector = np.asarray(embeddings[i], dtype=np.float32).tobytes() if embeddings is not None else b""
                 cur = self.conn.execute(
                     "INSERT INTO chunks (path, start_line, end_line, kind, symbols, text, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (record.path, chunk.start_line, chunk.end_line, chunk.kind, symbols, chunk.text,
-                     np.asarray(vector, dtype=np.float32).tobytes()),
+                    (record.path, chunk.start_line, chunk.end_line, chunk.kind, symbols, chunk.text, vector),
                 )
                 self.conn.execute(
                     "INSERT INTO chunks_fts (rowid, path, symbols, terms, text) VALUES (?, ?, ?, ?, ?)",
@@ -359,8 +360,9 @@ class Store:
         return list(rows)
 
     def vectors(self) -> tuple[np.ndarray, np.ndarray]:
+        """Chunk ids and their embeddings; both empty in an index without embeddings."""
         if self._vectors is None:
-            rows = self.conn.execute("SELECT id, embedding FROM chunks ORDER BY id").fetchall()
+            rows = self.conn.execute("SELECT id, embedding FROM chunks WHERE length(embedding) > 0 ORDER BY id").fetchall()
             if not rows:
                 self._vectors = (np.empty(0, dtype=np.int64), np.empty((0, 0), dtype=np.float32))
             else:

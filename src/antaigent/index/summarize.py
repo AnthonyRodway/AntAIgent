@@ -133,7 +133,7 @@ def _tree(paths: list[str]) -> dict[str, list[tuple[str, str]]]:
 def summarize(
     project: str,
     store: Store,
-    embedder: DocumentEmbedder,
+    embedder: DocumentEmbedder | None,
     complete: CompleteFn,
     *,
     model: str,
@@ -185,7 +185,8 @@ def summarize(
             report.errors.append(f"{key or project}: the model returned an empty summary")
             return False
         label = key or project
-        vector = embedder.embed_documents([f"{label} | summary\n{text}"])[0] if scope != "project" else None
+        embed = embedder is not None and scope != "project"
+        vector = embedder.embed_documents([f"{label} | summary\n{text}"])[0] if embed else None
         store.put_summary(Summary(scope, key, fingerprint, model, text, time.time()), vector)
         fingerprints[(scope, key)], texts[(scope, key)] = fingerprint, text
         return True

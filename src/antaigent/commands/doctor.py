@@ -15,7 +15,7 @@ def doctor() -> None:
     """Check that the model backend, the models, the GPU and the code parsers are ready."""
     settings = Settings.from_env()
     healthy = True
-    models = (settings.chat_model, settings.embed_model)
+    models = tuple(m for m in (settings.chat_model, settings.embedding) if m)
     try:
         with open_backend(settings) as client:
             where = f" at {settings.ollama_url}" if settings.backend == "ollama" else ""
@@ -23,8 +23,10 @@ def doctor() -> None:
                 where = f", models in {settings.home / 'models'}"
             _line("ok", f"{client.version()}{where} (ANTAI_BACKEND={settings.backend})")
             missing = client.missing(models)
-            for role, name in (("chat model", settings.chat_model), ("embedding model", settings.embed_model)):
-                if name in missing:
+            for role, name in (("chat model", settings.chat_model), ("embedding model", settings.embedding)):
+                if name is None:
+                    _line("ok", "embedding model: none, so search uses keywords, with the chat model suggesting them")
+                elif name in missing:
                     healthy = False
                     _line("fail", f"{role} {name} is missing. Run: {'; '.join(client.download_commands([name]))}")
                 else:

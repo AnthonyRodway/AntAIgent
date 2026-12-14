@@ -8,7 +8,7 @@ from rich.text import Text
 
 from ..config import Settings
 from ..llm.backend import ModelError
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ..query.retrieval import search as hybrid_search
 from ._common import ProjectOption, connect, console, fail, open_project
 
@@ -20,14 +20,18 @@ def search(
 ) -> None:
     """Show the excerpts a query retrieves, without asking the model. Handy for checking retrieval."""
     settings = Settings.from_env()
-    client = connect(settings, settings.embed_model)
+    client = connect(settings, settings.embedding)
     root, store = open_project(settings, path)
     with store:
         try:
-            hits = hybrid_search(store, Embedder(client, settings.embed_model, settings.embed_batch), query, k)
+            hits = hybrid_search(store, make_embedder(client, settings), query, k)
         except ModelError as exc:
             fail(str(exc))
-    table = Table(title=str(root), title_justify="left", caption="Vector/Keyword: rank in each search before fusion")
+    caption = (
+        "Vector/Keyword: rank in each search before fusion" if settings.embedding
+        else "Keyword search only (no embedding model), on the words given"
+    )
+    table = Table(title=str(root), title_justify="left", caption=caption)
     table.add_column("#", justify="right")
     table.add_column("Location", overflow="fold", ratio=3)
     table.add_column("Symbols", overflow="fold", ratio=2)

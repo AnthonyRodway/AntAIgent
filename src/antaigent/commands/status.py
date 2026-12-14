@@ -6,7 +6,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from ..config import Settings
+from ..config import NO_EMBEDDINGS, Settings
 from ._common import ProjectOption, console, open_project
 
 
@@ -38,7 +38,7 @@ def status(path: ProjectOption = None) -> None:
         )
     else:
         table.add_row("Summaries", Text("none yet (run antai summarize)", style="dim"))
-    table.add_row("Embedding model", signature[0] or "-")
+    table.add_row("Embedding model", "none (keyword search only)" if signature[0] == NO_EMBEDDINGS else signature[0] or "-")
     table.add_row("Chunk size", f"{signature[1]} characters" if len(signature) > 1 and signature[1] else "-")
     if last_learn:
         table.add_row("Last learned", dt.datetime.fromtimestamp(float(last_learn)).strftime("%Y-%m-%d %H:%M"))

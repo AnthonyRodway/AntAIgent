@@ -7,6 +7,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# ANTAI_EMBED_MODEL value for no embedding model: search then uses keywords only.
+NO_EMBEDDINGS = "none"
+
 # The chat and embedding models each backend uses unless ANTAI_CHAT_MODEL / ANTAI_EMBED_MODEL say otherwise.
 DEFAULT_MODELS = {
     "ollama": ("gpt-oss:20b", "nomic-embed-text"),
@@ -27,7 +30,8 @@ class Settings:
     llama_server: str = ""
     # llama.cpp only: a folder (a network share, say) that `antai setup` copies model files from.
     model_source: str = ""
-    # "" means the backend's default, from DEFAULT_MODELS.
+    # "" means the backend's default, from DEFAULT_MODELS. An embed_model of "none" means no
+    # embedding model: search uses keywords only, with the chat model suggesting the keywords.
     chat_model: str = ""
     embed_model: str = ""
     # Model that writes file, folder and project summaries; "" means the chat model.
@@ -53,7 +57,13 @@ class Settings:
         chat, embed = DEFAULT_MODELS[backend]
         object.__setattr__(self, "backend", backend)  # frozen: set during construction only
         object.__setattr__(self, "chat_model", self.chat_model or chat)
-        object.__setattr__(self, "embed_model", self.embed_model or embed)
+        embed_model = (self.embed_model or embed).strip()
+        object.__setattr__(self, "embed_model", NO_EMBEDDINGS if embed_model.lower() == NO_EMBEDDINGS else embed_model)
+
+    @property
+    def embedding(self) -> str | None:
+        """The embedding model, or None when search uses keywords only."""
+        return None if self.embed_model == NO_EMBEDDINGS else self.embed_model
 
     @classmethod
     def from_env(cls) -> Settings:

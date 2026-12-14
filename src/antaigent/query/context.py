@@ -19,6 +19,7 @@ from ..ingest.chunking import CODE_LANGUAGES, DOC_EXTENSIONS, NOTEBOOK_EXTENSION
 from ..ingest.pdf import PDF_EXTENSIONS
 from ..ingest.profiling import PROFILE_EXTENSIONS
 from .answer import build_messages
+from .keywords import CompleteFn, suggest_terms
 from .retrieval import Hit, QueryEmbedder, search
 
 MAX_SYMBOLS = 3
@@ -50,6 +51,7 @@ class Context:
     symbols: list[str] = field(default_factory=list)  # code symbols recognised in the question
     files: list[str] = field(default_factory=list)  # files recognised in the question
     summaries: list[str] = field(default_factory=list)  # paths whose summaries were included
+    terms: str = ""  # search terms the chat model suggested (indexes without embeddings)
 
 
 def _looks_like_code(token: str, marker: str | None) -> bool:
@@ -177,18 +179,22 @@ def search_text(question: str, history: Sequence[tuple[str, str]] = ()) -> str:
 
 def gather(
     store: Store,
-    embedder: QueryEmbedder,
+    embedder: QueryEmbedder | None,
     question: str,
     *,
     project: str,
     k: int,
     context_chars: int,
     history: Sequence[tuple[str, str]] = (),
+    complete: CompleteFn | None = None,
 ) -> Context:
+    """`complete` runs the chat model. In an index without embeddings it is asked for
+    search terms first, since keyword search alone misses answers worded differently."""
     query = search_text(question, history)
     ids, _ = store.vectors()
-    vector = embedder.embed_query(query) if len(ids) else None
-    hits = search(store, embedder, query, k, vector=vector)
+    vector = embedder.embed_query(query) if len(ids) and embedder is not None else None
+    terms = suggest_terms(complete, query) if complete is not None and not len(ids) else ""
+    hits = search(store, embedder, f"{query}\n{terms}" if terms else query, k, vector=vector)
 
     symbols = recognise_symbols(store, query)
     files = recognise_files(store, query)
@@ -235,4 +241,4 @@ def gather(
         notes.append(("Summaries of relevant files and folders", _truncate("\n".join(summary_lines), SUMMARY_CHARS)))
 
     messages, used = build_messages(question, hits, project, context_chars, notes=notes, history=history)
-    return Context(messages, used, symbols, files, used_summaries)
+    return Context(messages, used, symbols, files, used_summaries, terms)

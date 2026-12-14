@@ -19,7 +19,7 @@ from ..index.indexer import LearnReport
 from ..index.indexer import learn as learn_folder
 from ..index.store import Store
 from ..llm.backend import ModelError
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ..projects import Registry, index_path
 from ._common import connect, console, fail, short
 
@@ -30,8 +30,8 @@ def learn(
 ) -> None:
     """Index a folder. Re-run any time: only new or changed files are processed."""
     settings = Settings.from_env()
-    client = connect(settings, settings.embed_model)
-    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
+    # Without an embedding model, learning doesn't need the model backend at all.
+    embedder = make_embedder(connect(settings, settings.embedding), settings) if settings.embedding else None
     db = index_path(settings.home, path)
     console.print(f"Learning [bold]{escape(str(path))}[/]", highlight=False)
     console.print(f"[dim]Index: {escape(str(db))}[/]", highlight=False)

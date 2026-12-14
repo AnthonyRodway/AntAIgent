@@ -11,7 +11,7 @@ from rich.text import Text
 
 from ..config import Settings
 from ..llm.backend import Backend, ModelError
-from ..llm.embed import Embedder
+from ..llm.embed import make_embedder
 from ..query.context import gather
 from ..query.retrieval import Hit
 from ._common import ProjectOption, connect, console, fail, open_project
@@ -29,21 +29,25 @@ def ask(
     """Answer a question from what was learned about the project."""
     settings = Settings.from_env()
     chat_model = model or settings.chat_model
-    client = connect(settings, settings.embed_model, chat_model)
+    client = connect(settings, settings.embedding, chat_model)
     root, store = open_project(settings, path)
     with store:
-        embedder = Embedder(client, settings.embed_model, settings.embed_batch)
         try:
             with console.status("Searching the index..."):
                 context = gather(
-                    store, embedder, question,
+                    store, make_embedder(client, settings), question,
                     project=root.name, k=k or settings.top_k, context_chars=settings.context_chars,
+                    complete=lambda messages, max_tokens: client.complete(
+                        chat_model, messages, think=settings.think, max_tokens=max_tokens
+                    )[0],
                 )
         except ModelError as exc:
             fail(str(exc))
     if not context.hits:
         fail("The index is empty, so there's nothing to answer from. Check `antai status`.")
 
+    if context.terms:
+        console.print(f"[dim]Searched for: {escape(context.terms)}[/]", highlight=False)
     extras = [f"{len(context.hits)} excerpts"]
     if context.symbols or context.files:
         extras.append("graph: " + ", ".join(context.symbols + context.files))

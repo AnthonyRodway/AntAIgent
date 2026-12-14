@@ -15,6 +15,7 @@ from typing import Protocol
 
 import numpy as np
 
+from ..config import NO_EMBEDDINGS
 from ..ingest.chunking import DATA_EXTENSIONS, NOTEBOOK_EXTENSIONS, Chunk, Chunker
 from ..ingest.graph import FileGraph, GraphExtractor
 from ..ingest.pdf import PDF_EXTENSIONS, PdfError, read_pdf
@@ -42,6 +43,8 @@ READ_AHEAD_BYTES = 64_000_000
 # Files stored without chunks (skipped, empty, unchanged but touched) are written in
 # batches too; this many waiting are written without waiting for the next embedding.
 MAX_WAITING_RECORDS = 500
+# Without an embedding model, chunks are written this many at a time.
+KEYWORD_BATCH_CHUNKS = 512
 
 
 class DocumentEmbedder(Protocol):
@@ -183,16 +186,18 @@ def _read_ahead(
 
 class _Writer:
     """Stores what learning produces. Chunks are embedded a batch at a time on a background
-    thread, so Ollama works on one batch while the next is read and chunked, and each
+    thread, so the model works on one batch while the next is read and chunked, and each
     batch is written in one transaction together with the files stored without chunks.
+    Without an embedding model, batches are written as soon as they fill.
 
     SQLite connections belong to one thread, so all writes happen on the caller's."""
 
-    def __init__(self, store: Store, embedder: DocumentEmbedder, report: LearnReport):
+    def __init__(self, store: Store, embedder: DocumentEmbedder | None, report: LearnReport):
         self.store, self.embedder, self.report = store, embedder, report
         self.written: list[str] = []  # every path stored, for re-resolving their imports
         self.new_paths = False  # whether a file was stored that the index didn't have
-        self._pool = ThreadPoolExecutor(1, thread_name_prefix="antai-embed")
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="antai-embed") if embedder is not None else None
+        self._batch_limit = embedder.batch_size * 4 if embedder is not None else KEYWORD_BATCH_CHUNKS
         self._batch: list[tuple[FileRecord, list[Chunk], FileGraph | None, bool]] = []
         self._batch_chunks = 0
         self._embedding: tuple[list[tuple[FileRecord, list[Chunk], FileGraph | None, bool]], Future[np.ndarray]] | None = None
@@ -202,7 +207,7 @@ class _Writer:
     def add(self, record: FileRecord, chunks: list[Chunk], graph: FileGraph | None, is_new: bool) -> None:
         self._batch.append((record, chunks, graph, is_new))
         self._batch_chunks += len(chunks)
-        if self._batch_chunks >= self.embedder.batch_size * 4:
+        if self._batch_chunks >= self._batch_limit:
             self._send()
 
     def add_record(self, record: FileRecord, is_new: bool) -> None:
@@ -224,14 +229,18 @@ class _Writer:
         self._receive()
 
     def close(self) -> None:
-        """Stop the embedding thread, dropping a batch that hasn't been sent to Ollama yet."""
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        """Stop the embedding thread, dropping a batch that hasn't been sent to the model yet."""
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
 
     def _send(self) -> None:
         batch = self._batch
+        self._batch, self._batch_chunks = [], 0
+        if self._pool is None or self.embedder is None:
+            self._write(batch)
+            return
         texts = [embedding_text(rec.path, c) for rec, chunks, _, _ in batch for c in chunks]
         future = self._pool.submit(self.embedder.embed_documents, texts)
-        self._batch, self._batch_chunks = [], 0
         self._receive()  # store the previous batch while this one is embedded
         self._embedding = (batch, future)
 
@@ -248,7 +257,8 @@ class _Writer:
         with self.store.transaction():
             offset = 0
             for record, chunks, graph, is_new in batch:
-                self.store.put_file(record, chunks, vectors[offset : offset + len(chunks)], graph)
+                embeddings = vectors[offset : offset + len(chunks)] if vectors is not None else None
+                self.store.put_file(record, chunks, embeddings, graph)
                 offset += len(chunks)
                 report.chunks += len(chunks)
                 if is_new:
@@ -268,7 +278,7 @@ class _Writer:
 def learn(
     root: Path,
     store: Store,
-    embedder: DocumentEmbedder,
+    embedder: DocumentEmbedder | None,
     *,
     max_file_bytes: int = 1_000_000,
     max_pdf_bytes: int = 2_000_000,
@@ -276,10 +286,12 @@ def learn(
     full: bool = False,
     progress: ProgressFn | None = None,
 ) -> LearnReport:
+    """Bring the index up to date with the folder. With `embedder` None the chunks get no
+    embeddings, and search uses keywords only."""
     started = time.perf_counter()
     report = LearnReport()
 
-    signature = index_signature(embedder.model, chunk_chars)
+    signature = index_signature(embedder.model if embedder is not None else NO_EMBEDDINGS, chunk_chars)
     if full or store.get_meta("signature") != signature:
         report.rebuilt = bool(store.files())
         store.clear()

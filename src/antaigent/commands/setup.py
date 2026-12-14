@@ -35,7 +35,7 @@ def setup() -> None:
     if failed:
         console.print(f"[yellow]WARN[/] Not available: {', '.join(failed)}. Those files will use line-based splitting.")
 
-    models = (settings.chat_model, settings.embed_model)
+    models = tuple(m for m in (settings.chat_model, settings.embedding) if m)
     if settings.backend == "llamacpp":
         _setup_llamacpp(settings, models)
         return

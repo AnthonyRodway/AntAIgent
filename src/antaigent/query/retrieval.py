@@ -26,13 +26,21 @@ class Hit:
 
 
 def search(
-    store: Store, embedder: QueryEmbedder, query: str, k: int = 12, pool: int = 60, vector: np.ndarray | None = None
+    store: Store,
+    embedder: QueryEmbedder | None,
+    query: str,
+    k: int = 12,
+    pool: int = 60,
+    vector: np.ndarray | None = None,
 ) -> list[Hit]:
-    """`vector` is the query's embedding, if the caller already has it."""
+    """`vector` is the query's embedding, if the caller already has it. An index without
+    embeddings, or no embedder, means keyword search only."""
     ids, matrix = store.vectors()
     vector_ranked: list[int] = []
-    if len(ids):
-        sims = matrix @ (vector if vector is not None else embedder.embed_query(query))
+    if len(ids) and vector is None and embedder is not None:
+        vector = embedder.embed_query(query)
+    if len(ids) and vector is not None:
+        sims = matrix @ vector
         n = min(pool, len(ids))
         top = np.argpartition(-sims, n - 1)[:n]
         top = top[np.argsort(-sims[top])]

@@ -106,6 +106,7 @@ def _when(timestamp: float) -> str:
 class Turn(SavedTurn):
     done: bool = False
     html: str = ""
+    terms: str = ""  # search terms the chat model suggested; not saved with the chat
 
     @classmethod
     def restore(cls, saved: SavedTurn) -> Turn:
@@ -271,6 +272,7 @@ class AskPanel(QWidget):
             turn.sources = [(h.chunk.path, h.chunk.start_line, h.chunk.end_line) for h in payload.hits]
             turn.graph = payload.symbols + payload.files
             turn.summaries = payload.summaries
+            turn.terms = payload.terms
         elif kind == "thinking":
             turn.thinking += payload
         elif kind == "content":
@@ -366,6 +368,8 @@ class AskPanel(QWidget):
             meta.append("graph: " + ", ".join(turn.graph))
         if turn.summaries:
             meta.append(f"{len(turn.summaries)} summaries")
+        if turn.terms:
+            meta.append(f"searched for: {turn.terms}")
         if meta:
             out.append(f"<p>{muted(esc(' | '.join(meta)), theme)}</p>")
         if turn.thinking and self.reasoning.currentData():

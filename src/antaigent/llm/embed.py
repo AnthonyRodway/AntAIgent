@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from ..config import Settings
 from .backend import Backend
 
 # Some embedding models are trained with task prefixes and retrieve noticeably
@@ -48,3 +49,10 @@ class Embedder:
 
     def embed_query(self, text: str) -> np.ndarray:
         return self._embed([self._query_prefix + text])[0]
+
+
+def make_embedder(client: Backend, settings: Settings) -> Embedder | None:
+    """The configured embedding model, or None when search uses keywords only."""
+    if settings.embedding is None:
+        return None
+    return Embedder(client, settings.embedding, settings.embed_batch)
