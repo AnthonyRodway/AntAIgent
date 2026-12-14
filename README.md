@@ -1,60 +1,253 @@
 # AntAIgent
 
-A learner agent that runs completely locally. Point it at a folder of code or data, let it
-build an understanding of what's there, then ask it questions to help you understand or
-develop the system further. Nothing leaves your machine: models run in
-[Ollama](https://ollama.com) and the index is a SQLite file on disk.
+AntAIgent answers questions about a folder of code or data. You point it at a folder, it
+reads and indexes the files once ("learning"), and then you ask questions in plain English.
+Answers cite the files and lines they come from, such as `src/report.py:40-62`.
 
-## Requirements
+Everything runs on your own PC. The AI models run locally, in
+[llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com), and the
+index is a SQLite file under `~/.antai`. Your files and questions never leave the machine.
 
-- [Ollama](https://ollama.com/download) with two models:
+**What you need:**
+
+- Windows with PowerShell. macOS and Linux work too: see the note in [step 2](#2-turn-on-the-environment).
+- An NVIDIA GPU with 16 GB of memory is best. Without one it works, but slowly.
+- About 15 GB of free disk space for the models.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), which installs Python and
+  AntAIgent's libraries.
+
+## Contents
+
+- [Quick start](#quick-start)
+  1. [Install AntAIgent](#1-install-antaigent)
+  2. [Turn on the environment](#2-turn-on-the-environment)
+  3. [Choose where the models run](#3-choose-where-the-models-run)
+  4. [Finish setup and check it](#4-finish-setup-and-check-it)
+  5. [Learn a folder and ask a question](#5-learn-a-folder-and-ask-a-question)
+- [Everyday use](#everyday-use)
+- [Troubleshooting](#troubleshooting)
+- [The desktop app](#the-desktop-app)
+- [What gets learned](#what-gets-learned): [skipped files](#skipped-files),
+  [data files](#data-files), [PDFs](#pdfs), [summaries](#summaries)
+- [Where the models run](#where-the-models-run): [llama.cpp](#llamacpp),
+  [Ollama](#ollama), [without an embedding model](#without-an-embedding-model)
+- [Settings](#settings)
+- [How it works](#how-it-works)
+- [Project layout](#project-layout)
+- [Development](#development)
+- [Roadmap](#roadmap)
+
+## Quick start
+
+Steps 1 to 4 are done once. After that, see [Everyday use](#everyday-use).
+
+### 1. Install AntAIgent
+
+Open a PowerShell terminal in the AntAIgent folder. In VS Code: **Terminal → New Terminal**,
+and pick the AntAIgent folder if it asks. Then run:
+
+```powershell
+uv venv --python 3.12
+uv pip install -e ".[gui]"
+```
+
+This creates a private Python environment in the `.venv` folder and installs AntAIgent and
+its libraries there. Nothing is installed system-wide. Leave out `[gui]` if you don't want the
+desktop app.
+
+**Run `uv venv` only the first time.** If the AntAIgent folder already has a `.venv` folder,
+skip to step 2. Running `uv venv` again deletes the environment to replace it. While VS Code
+is using the environment, that stops halfway with *Access is denied* and leaves it broken.
+To install updates later, `uv pip install -e ".[gui]"` on its own is enough.
+
+### 2. Turn on the environment
+
+The `antai` command is inside `.venv\Scripts`, so PowerShell only finds it once the
+environment is turned on ("activated"). From the AntAIgent folder, run:
+
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+**It worked if your prompt now starts with `(.venv)`**, like this:
+
+```
+(.venv) PS C:\Users\you\Desktop\AntAIgent>
+```
+
+It stays on until you close that terminal. **Every new terminal needs it again**, unless you
+do one of these:
+
+- **Let VS Code do it (recommended).** Press Ctrl+Shift+P, run **Python: Select
+  Interpreter**, choose the AntAIgent folder if it asks, and pick the entry marked `.venv`.
+  Then close the terminal and open a new one. From now on, every new terminal in the
+  AntAIgent folder starts with `(.venv)`.
+- **Skip activation** and type the full path each time, from the AntAIgent folder:
+  `.venv\Scripts\antai ask "..."`.
+
+If PowerShell says *running scripts is disabled on this system*, first run
+`Set-ExecutionPolicy -Scope Process RemoteSigned`. It only affects that one terminal.
+
+On macOS or Linux, activate with `source .venv/bin/activate`. Everything else is the same.
+
+All the commands from here on assume your prompt starts with `(.venv)`.
+
+### 3. Choose where the models run
+
+AntAIgent uses two models: `gpt-oss-20b` writes the answers (13.8 GB) and
+`nomic-embed-text` finds the relevant files (0.3 GB). Pick **one** way to run them.
+
+**A. llama.cpp** (the default). It doesn't need the Ollama app. `antai setup` in the next
+step downloads llama.cpp and copies the two model files into place. It copies them from one
+of two places:
+
+- **Ollama's model store**, if Ollama is or was installed on this PC with those models.
+  Nothing to do here.
+- **A folder you name**, otherwise. Get the two files (`gpt-oss-20b.gguf` and
+  `nomic-embed-text.gguf`) from someone who has them: they're in `~/.antai/models` on any PC
+  that ran this setup. Put them in a folder, such as a network share or a USB drive, and run
+  this once:
+
+  ```powershell
+  setx ANTAI_MODEL_SOURCE "\\server\share\antai-models"
   ```
-  ollama pull gpt-oss:20b
-  ollama pull nomic-embed-text
-  ```
-  `gpt-oss:20b` needs about 13 GB of memory. It runs well on a 16 GB GPU. On CPU it works but is slow.
-- Python 3.10+ and [uv](https://docs.astral.sh/uv/) (or plain `pip`)
 
-## Install
+**B. Ollama**. Install the [Ollama app](https://ollama.com/download), then run:
 
-```
-uv venv
-uv pip install -e ".[gui,dev]"
-.venv\Scripts\antai setup      # one-time: downloads code parsers (needs internet)
-.venv\Scripts\antai doctor     # checks Ollama, models, GPU use, parsers and extras
+```powershell
+ollama pull gpt-oss:20b
+ollama pull nomic-embed-text
+setx ANTAI_BACKEND ollama
 ```
 
-On macOS/Linux use `.venv/bin/antai`. Leave out `gui` if you only want the command line.
+After any `setx`, **close and reopen VS Code** (all of it, not just the terminal), or open a
+new PowerShell window. Programs only see a `setx` setting once they restart.
 
-## Use
+### 4. Finish setup and check it
 
+```powershell
+antai setup
+antai doctor
 ```
-antai learn C:\path\to\project          # index a folder (re-run any time; only changes are processed)
+
+- `antai setup` downloads the code parsers. With llama.cpp, it also downloads llama.cpp and
+  copies the two model files. It needs internet. Running it again is safe, because it skips
+  whatever is already there.
+- `antai doctor` checks everything and prints one line per check. Lines starting with `OK`
+  or `--` are fine. A `WARN` or `FAIL` line says what's wrong.
+
+### 5. Learn a folder and ask a question
+
+```powershell
+antai learn C:\path\to\project
 antai ask "How does the reporter build its summary?"
-antai summarize                         # optional: file, folder and project summaries (see below)
-antai gui                               # the desktop app
 ```
 
-Other commands:
+`learn` reads the whole folder the first time. Later runs only process files that changed.
+The first question takes about 20 seconds, because the models have to load. They then stay
+loaded for 30 minutes, so later questions are quicker.
 
+To use the desktop app instead, run `antai gui`.
+
+## Everyday use
+
+1. Open a terminal and check that the prompt starts with `(.venv)`. If not, see
+   [step 2](#2-turn-on-the-environment).
+2. If the project's files changed, run `antai learn <folder>` again. `antai watch` keeps the
+   index up to date while you work.
+3. Ask with `antai ask "..."`, or use `antai gui`.
+
+Once the environment is on, `antai` works from any folder, not just the AntAIgent one.
+
+| Command | What it does |
+|---|---|
+| `antai learn <folder>` | Index a folder. Run it again any time: only changes are processed. |
+| `antai ask "<question>"` | Answer a question about the project, with citations. |
+| `antai gui` | Open the [desktop app](#the-desktop-app). |
+| `antai summarize` | Write file, folder and project summaries, which help with broad questions ([more](#summaries)). |
+| `antai search "<words>"` | Show what the search finds, without asking the model. |
+| `antai symbol <name>` | Where a function or class is defined, what calls it, and what it calls. |
+| `antai deps <file>` | What a file imports, and which files import it. |
+| `antai overview` | The project overview and the top-level folder summaries. |
+| `antai watch` | Re-learn automatically while you work. Ctrl+C stops it. |
+| `antai status` | What's indexed, and what was skipped and why. |
+| `antai projects` | Every folder you've learned. |
+| `antai doctor` | Check the models, GPU use and optional extras. |
+| `antai setup` | One-time downloads (see [step 4](#4-finish-setup-and-check-it)). |
+
+Commands work on the learned project that contains your current folder, or else on the one
+you used most recently. Add `-p <folder>` to choose one.
+
+Useful `ask` options:
+
+- `--think low` or `--think medium` for quicker answers to simple questions. The default is
+  `high`.
+- `--show-thinking` to see the model's reasoning.
+- `-k 20` to give the model more excerpts.
+- `-m <model>` to use a different chat model.
+
+## Troubleshooting
+
+**`antai : The term 'antai' is not recognized`**
+The environment isn't on in this terminal. From the AntAIgent folder, run
+`.venv\Scripts\Activate.ps1` ([step 2](#2-turn-on-the-environment)). Typing `activate` or
+`.venv` on its own doesn't work. Neither does `setup` on its own: that runs an unrelated
+PowerShell command. It's always `antai setup`.
+
+**`.venv\Scripts\Activate.ps1 : The module '.venv' could not be loaded`**
+PowerShell can't find that file. First check that you're in the AntAIgent folder:
+`cd C:\path\to\AntAIgent`. If you are, the environment is missing its activate script.
+That usually means `uv venv` was run again and stopped halfway. Repair it as described in the
+next problem.
+
+**`uv venv` says `failed to remove directory ...\.venv\Scripts: Access is denied`**
+Something is still running from the environment, usually VS Code: its Python extensions
+(such as the Black formatter) run `.venv\Scripts\python.exe`, and Windows won't delete a
+program that's running. uv deleted part of the environment before it stopped, so AntAIgent
+and the activate script are gone.
+
+**Don't run `uv venv` again: while VS Code is open, it fails the same way.** Repair the
+environment in place instead. This works with VS Code open. From the AntAIgent folder:
+
+```powershell
+uv pip install -e ".[gui]"
+uv venv --clear --python 3.12 $env:TEMP\antai-scripts
+Copy-Item $env:TEMP\antai-scripts\Scripts\activate.ps1 .venv\Scripts\
 ```
-antai search "spatial validation"       # see what retrieval finds, without the model
-antai symbol Logger.log                 # where it's defined, what calls it, what it calls
-antai deps Logger.py                    # what a file imports, and which files import it
-antai overview                          # the project overview and top-level folder summaries
-antai watch                             # re-learn automatically while you work (Ctrl+C to stop)
-antai status                            # what's indexed, what was skipped and why
-antai projects                          # every folder you've learned
-```
 
-Commands work on the learned project that contains your current folder, otherwise the one
-used most recently. Pass `-p <folder>` to choose explicitly.
+The first line puts AntAIgent and its libraries back. The other two make a throwaway
+environment in your temp folder and copy its activate script, which works in any folder.
+Then run `.venv\Scripts\Activate.ps1` and `antai doctor` to check.
 
-Useful `ask` options: `--think medium|high` for harder questions, `--show-thinking` to see
-the model's reasoning, `-k 20` to retrieve more excerpts, `-m <model>` to use another Ollama
-model.
+If you'd rather start from a completely fresh environment, close VS Code (and the AntAIgent
+app) first. Then run `uv venv --clear --python 3.12` and `uv pip install -e ".[gui]"` from a
+PowerShell window opened from the Start menu.
 
-### The desktop app
+Either way, your indexes, chats and model files are safe. They're stored in `~/.antai`, not
+in `.venv`.
+
+**`running scripts is disabled on this system`**
+Run `Set-ExecutionPolicy -Scope Process RemoteSigned`, then activate again.
+
+**New VS Code terminals don't start with `(.venv)`**
+VS Code is using a different Python for the AntAIgent folder. Run **Python: Select
+Interpreter**, pick `.venv`, and open a *new* terminal. Terminals that are already open
+don't change.
+
+**`python` starts the wrong version**
+Without activation, `python` is whatever Python is installed system-wide. Activate first, or
+run `.venv\Scripts\python`.
+
+**`antai doctor` shows the wrong backend after `setx ANTAI_BACKEND ...`**
+The terminal started before the setting existed. Close and reopen VS Code, or open a new
+PowerShell window. To switch only the current terminal, run `$env:ANTAI_BACKEND = "ollama"`
+(or `"llamacpp"`).
+
+**An answer takes a long time to start**
+After 30 minutes without questions, the models are unloaded to free the GPU. The next
+question loads them again, which takes about 10 to 20 seconds.
+
+## The desktop app
 
 `antai gui` opens a native window (Qt). On Windows, `antai-gui` starts it without a console
 window, so you can pin it to the taskbar. It has:
@@ -75,15 +268,9 @@ window, so you can pin it to the taskbar. It has:
 Chats are stored in `chats.db` next to the project's index, not inside it, so rebuilding
 the index (`learn --full`, or changing the embedding model) never deletes them.
 
-### Summaries
+## What gets learned
 
-`antai summarize` (or **Summarize** in the app) has the chat model write a short summary of
-every file, then every folder, then an overview of the whole project. `ask` uses them for
-broad questions such as "what does this project do?" or "where is validation handled?",
-which no single excerpt answers. The first run takes a few seconds per file. After that,
-only files that changed since their summary, and the folders above them, are redone.
-
-### Controlling what gets learned
+### Skipped files
 
 `.gitignore` files are honoured at every level, and common noise is skipped by default
 (`.git`, `node_modules`, virtual environments, build output, lock files, binaries, images,
@@ -97,12 +284,14 @@ and answers can quote it: `.env` and `.env.*` (but not `.env.example`, `.env.sam
 `id_rsa` and friends), and `.netrc`, `.pypirc` and `.npmrc`. Symlinks and junctions that
 point outside the folder are not followed, so learning never reads files from elsewhere.
 
-For anything else, add a `.antaiignore` file with gitignore syntax, for example:
+To skip anything else, add a `.antaiignore` file with gitignore syntax, for example:
 
 ```
 archive/
 *.log
 ```
+
+`antai status` lists every skipped file and the reason.
 
 ### Data files
 
@@ -111,7 +300,7 @@ column's type, value range, mean, most common values and how often it's empty, p
 sample rows (one profile per Excel sheet). SQLite databases and GeoPackages get a description
 of each table's columns. That lets `ask` answer questions like "which file has the biomass
 column?" or "what are the possible values of status?". Profiling uses DuckDB and runs
-locally; files over 200 MB are profiled from a 500,000-row sample.
+locally. Files over 200 MB are profiled from a 500,000-row sample.
 
 ### PDFs
 
@@ -121,24 +310,104 @@ filled into their form fields, so answers can cite the pages they use, such as
 skipped until it has been through OCR. Password-protected PDFs are skipped too. PDFs that
 were skipped before this was added are read on the next `learn`.
 
-## Configuration
+### Summaries
 
-Every setting can be overridden with an environment variable:
+`antai summarize` (or **Summarize** in the app) has the chat model write a short summary of
+every file, then every folder, then an overview of the whole project. `ask` uses them for
+broad questions such as "what does this project do?" or "where is validation handled?",
+which no single excerpt answers. The first run takes a few seconds per file. After that,
+only files that changed since their summary, and the folders above them, are redone.
+
+## Where the models run
+
+`ANTAI_BACKEND` chooses: `llamacpp` (the default) or `ollama`. Both use the same model files,
+so answers and search are the same, and an index built with one works with the other without
+relearning.
+
+### llama.cpp
+
+The default. AntAIgent starts llama.cpp's `llama-server` itself, so it doesn't need the
+Ollama app and also works on PCs where that isn't allowed.
+
+`antai setup` gets everything without Hugging Face or the Ollama app:
+
+- **llama.cpp** comes from its official GitHub releases: the newest build that has been out
+  for a day, the CUDA version for NVIDIA GPUs (about 750 MB) and Vulkan otherwise. Each file
+  is checked against the SHA-256 GitHub publishes. It goes in `~/.antai/llama.cpp`. To use
+  a copy IT installed instead, set `ANTAI_LLAMA_SERVER` to its `llama-server.exe`.
+- **The models** (`gpt-oss-20b.gguf`, 13.8 GB, and `nomic-embed-text.gguf`, 0.3 GB) are
+  copied into `~/.antai/models` from one of two places:
+  - Ollama's model store, if Ollama is or was installed on this PC.
+  - The folder named in `ANTAI_MODEL_SOURCE`, such as a network share or a USB drive
+    holding the two files. They can be copied from `~/.antai/models` on a PC that already
+    has them.
+
+  Either way, they're checked against the SHA-256 sums AntAIgent records for them. GitHub
+  can't host them, because it limits files to 2 GB.
+- **gpt-oss's chat template**, which Ollama's file doesn't include, ships with AntAIgent
+  (`llm/templates/gpt-oss.jinja`, from the gpt-oss release, Apache-2.0).
+
+**Removing Ollama afterwards.** Once `antai setup` has copied the models, Ollama isn't
+needed. You can uninstall it, and AntAIgent never contacts it while it uses llama.cpp.
+Existing indexes keep working. After that, `~/.antai/models` holds the only copy
+of the model files on the PC, and `antai setup` can't copy them again. So first keep a copy of
+the two `.gguf` files somewhere else, such as a network share or a USB drive. You can then
+restore them with `ANTAI_MODEL_SOURCE`.
+
+How it runs:
+
+- One `llama-server` per model, listening only on 127.0.0.1, with a random access key
+  (`~/.antai/llama.cpp/api-key.txt`) so other programs can't use it, and `--offline` so it
+  never uses the network.
+- The servers keep running between commands, so a question doesn't wait for the 13 GB model
+  to load again. After `ANTAI_KEEP_ALIVE` (30 minutes) without requests they free the GPU,
+  and the next question loads the model again (about 10 s). Their logs are in
+  `~/.antai/llama.cpp/logs`.
+
+Check with IT that llama.cpp itself is allowed. If Ollama is blocked because local AI isn't
+allowed, llama.cpp falls under the same rule.
+
+### Ollama
+
+Set `ANTAI_BACKEND` to `ollama` to use the Ollama app instead (see
+[step 3](#3-choose-where-the-models-run)). AntAIgent talks to it at `http://127.0.0.1:11434`,
+using the models `gpt-oss:20b` and `nomic-embed-text`. `ANTAI_OLLAMA_URL` points it
+elsewhere, but that sends your files and questions to that machine, and `antai doctor` warns
+when it does.
+
+### Without an embedding model
+
+With `ANTAI_EMBED_MODEL=none`, learning needs no model at all, and search uses only the
+keyword index. Before searching, the chat model turns each question into likely search
+terms, such as identifiers and synonyms, so that "how do people sign in?" still finds
+`check_password`. `ask` prints the terms it searched for, and the app shows them under each
+answer. This is weaker than embeddings when a question's wording is far from the files', and
+each question makes one extra, short model call. Each project needs one `learn` after
+switching to or from `none`, because an index belongs to the embedding model that built it.
+
+## Settings
+
+Every setting has a default, and an environment variable overrides it. Set one for the
+current terminal with `$env:NAME = "value"`, or for good with `setx NAME value` (then open a
+new terminal).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANTAI_CHAT_MODEL` | `gpt-oss:20b` | Model that writes answers |
+| `ANTAI_BACKEND` | `llamacpp` | Where the models run: `llamacpp` or `ollama`. See [Where the models run](#where-the-models-run). |
+| `ANTAI_CHAT_MODEL` | `gpt-oss-20b`; Ollama: `gpt-oss:20b` | Model that writes answers. With llama.cpp, a name in `~/.antai/models` (without `.gguf`) or a path to a `.gguf` file. |
 | `ANTAI_SUMMARY_MODEL` | the chat model | Model that writes summaries |
-| `ANTAI_EMBED_MODEL` | `nomic-embed-text` | Model that embeds chunks (changing it rebuilds the index) |
-| `ANTAI_THINK` | `low` | Reasoning effort: `low`, `medium`, `high` |
-| `ANTAI_NUM_CTX` | `16384` | Context window requested from Ollama |
-| `ANTAI_KEEP_ALIVE` | `30m` | How long Ollama keeps models loaded between questions. The app starts loading them as you type a question, so the first answer doesn't wait for them. |
+| `ANTAI_EMBED_MODEL` | `nomic-embed-text` | Model that embeds chunks (changing it rebuilds the index). `none` means keyword search only ([more](#without-an-embedding-model)). |
+| `ANTAI_THINK` | `high` | Reasoning effort: `low`, `medium` or `high`. Higher is slower but better for hard questions. |
+| `ANTAI_NUM_CTX` | `16384` | Context window for the chat model |
+| `ANTAI_KEEP_ALIVE` | `30m` | How long models stay loaded between questions. The app starts loading them as you type a question, so the first answer doesn't wait for them. |
+| `ANTAI_LLAMA_SERVER` | the newest in `~/.antai/llama.cpp` | llama.cpp only: the `llama-server` program to use |
+| `ANTAI_MODEL_SOURCE` | none | llama.cpp only: a folder `antai setup` copies model files from, such as a network share |
 | `ANTAI_TOP_K` | `12` | Excerpts retrieved per question |
 | `ANTAI_CONTEXT_CHARS` | `30000` | Upper bound on excerpt text sent to the model |
 | `ANTAI_CHUNK_CHARS` | `2400` | Target chunk size (changing it rebuilds the index) |
 | `ANTAI_MAX_FILE_BYTES` | `1000000` | Larger files are skipped (CSV/TSV are previewed instead) |
 | `ANTAI_MAX_PDF_BYTES` | `2000000` | Larger PDFs are skipped |
-| `ANTAI_HOME` | `~/.antai` | Where indexes are stored |
+| `ANTAI_HOME` | `~/.antai` | Where indexes, chats, llama.cpp and model files are stored |
 | `ANTAI_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server. Proxy settings are ignored for a local address, so requests can't detour through a proxy. Pointing this at another machine sends your files and questions there; `antai doctor` warns when it does. |
 
 ## How it works
@@ -155,7 +424,9 @@ Every setting can be overridden with an environment variable:
    `~/.antai/projects/<name>-<hash>/index.db` along with a full-text index. The learned
    folder itself is never written to.
 5. **Retrieve** with a hybrid search: vector similarity and BM25 keyword search
-   (camelCase and snake_case aware), merged with reciprocal rank fusion.
+   (camelCase and snake_case aware), merged with reciprocal rank fusion. Without an
+   embedding model, only the keyword search runs, on the question plus the search terms
+   the chat model suggests for it.
 6. **Answer** by passing `gpt-oss` the project overview, the summaries of the most relevant
    files and folders, code-graph facts about any function, class or file the question
    names (where it's defined, what calls it, what imports it), and as many of the best
@@ -165,9 +436,10 @@ Re-running `learn` compares each file's size, modification time and content hash
 new or changed files are re-processed. Deleted files are removed from the index, and so are
 their summaries and graph entries.
 
-Learning keeps Ollama busy: files are read several at a time (antivirus scanning makes
-each file slow to open on Windows), and each batch of chunks is embedded while the next
-files are chunked and mapped, so a large folder learns at about the speed Ollama embeds.
+Learning keeps the embedding model busy: files are read several at a time (antivirus
+scanning makes each file slow to open on Windows), and each batch of chunks is embedded
+while the next files are chunked and mapped, so a large folder learns at about the speed
+the model embeds.
 
 ## Project layout
 
@@ -178,7 +450,7 @@ src/antaigent/
   cli.py, config.py, projects.py, __main__.py   app wiring and settings, used everywhere
   ingest/     reading a folder: files, chunks, data profiles and code facts
   index/      building, updating and storing the index, summaries, watching for changes
-  llm/        talking to models through Ollama
+  llm/        talking to models through llama.cpp or Ollama
   query/      gathering context for a question and building the prompt
   commands/   one file per antai command
   gui/        the desktop app
@@ -196,13 +468,18 @@ src/antaigent/
 | `ingest/pdf.py` | Reads a PDF's text page by page with pypdf, adding the values filled into its form fields, and says why a PDF can't be read (password protected, scanned, damaged). |
 | `ingest/profiling.py` | Profiles CSV, TSV, Parquet and Excel files with DuckDB (types, ranges, common values, empties, sample rows) and describes SQLite and GeoPackage tables. |
 | `ingest/graph.py` | Finds definitions and call sites with tree-sitter tags queries, finds imports for each language, and resolves imports to project files. |
-| `index/indexer.py` | Runs `learn`: walks the folder, works out which files changed, reads them a few at a time, then chunks, profiles and maps them. Each batch of chunks is embedded on a background thread while the next is prepared, and saved to the store in one transaction. |
+| `index/indexer.py` | Runs `learn`: walks the folder, works out which files changed, reads them a few at a time, then chunks, profiles and maps them. Each batch of chunks is embedded on a background thread while the next is prepared (without an embedding model, it isn't embedded), and saved to the store in one transaction. |
 | `index/store.py` | The per-project SQLite database: file records, chunks, embeddings, the keyword index, the code graph and summaries, plus the queries that read them. |
 | `index/summarize.py` | Has the chat model summarize each file, then each folder from its contents, then the project; fingerprints each summary so only stale ones are redone. |
 | `index/watch.py` | Watches a folder for changes (with `watchfiles`) so the index can be brought up to date. |
-| `llm/ollama.py` | A small client for the Ollama API. It lists models, creates embeddings, and streams chat replies, keeping the reasoning separate from the answer. |
+| `llm/backend.py` | What every model backend offers (check models, load, embed, stream a chat reply), and `open_backend`, which gives the one `ANTAI_BACKEND` names. The rest of the code only uses this. |
+| `llm/ollama.py` | The Ollama backend: a small client for the Ollama API. It lists models, creates embeddings, and streams chat replies, keeping the reasoning separate from the answer. |
+| `llm/llamacpp.py` | The llama.cpp backend: starts one `llama-server` per model (local only, with an access key, freeing the GPU when idle), reuses running servers across commands, and streams chat replies the same way. |
+| `llm/llamacpp_install.py` | `antai setup` for llama.cpp: downloads and checks llama.cpp from GitHub, and copies the model files from Ollama's store or `ANTAI_MODEL_SOURCE`, checking their SHA-256. |
+| `llm/templates/gpt-oss.jinja` | OpenAI's chat template for gpt-oss, which llama.cpp needs and Ollama's model file lacks. |
 | `llm/embed.py` | Turns chunks and questions into normalized vectors, adding the task prefixes some embedding models expect (such as nomic's `search_document:` and `search_query:`). |
-| `query/retrieval.py` | Runs a meaning-based search and a keyword search, and merges the two rankings into one list of best matches. |
+| `query/retrieval.py` | Runs a meaning-based search and a keyword search, and merges the two rankings into one list of best matches. Without embeddings, only the keyword search runs. |
+| `query/keywords.py` | For indexes without embeddings: asks the chat model which search terms the answer is likely to contain. |
 | `query/context.py` | Gathers everything for one question: the search results, the project overview, relevant summaries, and graph facts about the symbols and files the question names. Used by both `ask` and the app. |
 | `query/answer.py` | Builds the prompt for the chat model: the instructions, the gathered notes, earlier turns of the conversation, and as many excerpts as fit the context budget. |
 
@@ -221,8 +498,8 @@ src/antaigent/
 | `gui.py` | `antai gui`: opens the desktop app. |
 | `status.py` | `antai status`: summarizes a project's index (files, chunks, code graph, summaries, embedding model, last run) and lists skipped files with the reason. |
 | `projects.py` | `antai projects`: lists every learned folder and whether its index still exists. |
-| `doctor.py` | `antai doctor`: checks Ollama, the models, GPU use, the code parsers, and the optional extras (DuckDB, openpyxl, pypdf, watchfiles, PySide6). |
-| `setup.py` | `antai setup`: one-time download of the code parsers, plus a check for the Ollama models. |
+| `doctor.py` | `antai doctor`: checks the model backend, the models, GPU use, the code parsers, and the optional extras (DuckDB, openpyxl, pypdf, watchfiles, PySide6). |
+| `setup.py` | `antai setup`: one-time download of the code parsers, plus llama.cpp and its model files (llama.cpp) or a check that Ollama has the models. |
 | `_common.py` | Helpers the commands share: console output, error messages, the `--path` option, and opening the right project's index. |
 
 **`gui/`**, the desktop app:
@@ -234,23 +511,29 @@ src/antaigent/
 | `panels.py` | The Ask, Search, File, Symbol and Overview tabs, and the sidebar's file tree, symbol finder and saved chats. |
 | `widgets.py` | A code view with line numbers, syntax colouring and highlighted lines, and a browser whose links navigate the app. |
 | `render.py` | Turns Markdown answers and code into the HTML Qt can display, and makes citations into links. |
-| `workers.py` | Background jobs (learn, summarize, ask, search, watch, Ollama status), each on its own thread with its own database connection, and the warm-up that loads the models while a question is typed. |
+| `workers.py` | Background jobs (learn, summarize, ask, search, watch, model status), each on its own thread with its own database connection, and the warm-up that loads the models while a question is typed. |
 
 The tests in `tests/` cover file discovery (`test_walker.py`), chunking (`test_chunking.py`),
 data profiling (`test_profiling.py`), PDFs (`test_pdf.py`), the code graph (`test_graph.py`), indexing, incremental
 updates, graph upkeep and search (`test_index_and_search.py`), learning when Ollama fails or is
 cancelled part way (`test_learn_pipeline.py`), summaries (`test_summarize.py`), the Ollama
-client (`test_ollama.py`), saved chats (`test_chats.py`), watching (`test_watch.py`), the
+client (`test_ollama.py`), choosing a backend (`test_backends.py`), llama.cpp and its setup, against a fake server, GitHub and Ollama store
+(`test_llamacpp.py`), keyword search without an embedding model (`test_keyword_search.py`),
+saved chats (`test_chats.py`), watching (`test_watch.py`), the
 commands (`test_cli.py`) and the app (`test_gui.py`, run without a screen). `conftest.py`
 provides the fake embedder that lets them run without Ollama.
 
 ## Development
 
-```
-.venv\Scripts\python -m pytest
+Install the test tools as well, then run the tests from the AntAIgent folder with the
+environment on:
+
+```powershell
+uv pip install -e ".[gui,dev]"
+python -m pytest
 ```
 
-The tests use a fake embedder, so they run without Ollama.
+The tests use a fake embedder, so they run without Ollama or llama.cpp.
 
 ## Roadmap
 
