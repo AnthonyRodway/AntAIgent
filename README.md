@@ -24,7 +24,7 @@ index is a SQLite file under `~/.antai`. Your files and questions never leave th
   3. [Choose where the models run](#3-choose-where-the-models-run)
   4. [Finish setup and check it](#4-finish-setup-and-check-it)
   5. [Learn a folder and ask a question](#5-learn-a-folder-and-ask-a-question)
-- [Everyday use](#everyday-use)
+- [Everyday use](#everyday-use): [questions about AntAIgent itself](#questions-about-antaigent-itself)
 - [Troubleshooting](#troubleshooting)
 - [The desktop app](#the-desktop-app)
 - [What gets learned](#what-gets-learned): [skipped files](#skipped-files),
@@ -172,7 +172,7 @@ Once the environment is on, `antai` works from any folder, not just the AntAIgen
 | `antai watch` | Re-learn automatically while you work. Ctrl+C stops it. |
 | `antai status` | What's indexed, and what was skipped and why. |
 | `antai projects` | Every folder you've learned. |
-| `antai doctor` | Check the models, GPU use and optional extras. |
+| `antai doctor` | Check the models, GPU use, AntAIgent's own files and optional extras. |
 | `antai setup` | One-time downloads (see [step 4](#4-finish-setup-and-check-it)). |
 
 Commands work on the learned project that contains your current folder, or else on the one
@@ -185,6 +185,33 @@ Useful `ask` options:
 - `--show-thinking` to see the model's reasoning.
 - `-k 20` to give the model more excerpts.
 - `-m <model>` to use a different chat model.
+
+### Questions about AntAIgent itself
+
+AntAIgent knows its own README and code. Whichever project you're in, you can ask it how to
+set it up, use it or change its settings:
+
+```powershell
+antai ask "How do I make antai skip a folder?"
+antai ask "What does ANTAI_TOP_K do?"
+```
+
+A question is about AntAIgent when it names it: `antai`, `AntAIgent`, an `ANTAI_` setting or
+`.antaiignore`. In the app, so is a short follow-up to such a question. AntAIgent then adds
+excerpts of its own files to the project's, and cites them as `AntAIgent/<path>`, such as
+`AntAIgent/README.md:388-412`. In the app, those citations open in the File tab like any
+other.
+
+There's nothing to set up. The first question about AntAIgent learns its README,
+`pyproject.toml` and `src` folder, which takes a few seconds. Later questions only relearn
+what changed, so answers keep up with the code. The tests are left out, because their
+made-up projects and settings would pass for AntAIgent's own.
+
+This index is kept apart from your projects, in `itself.db` under `~/.antai/projects`.
+`antai projects` doesn't list it, and it never changes an index you built with
+`antai learn` for the AntAIgent folder. When the project you're asking about *is* the
+AntAIgent folder, nothing is added, because the project's index has the files already.
+`antai doctor` shows how many of its own files AntAIgent has learned.
 
 ## Troubleshooting
 
@@ -448,6 +475,7 @@ All the code is in `src/antaigent/`, grouped by pipeline stage:
 ```
 src/antaigent/
   cli.py, config.py, projects.py, __main__.py   app wiring and settings, used everywhere
+  self_knowledge.py                             AntAIgent's knowledge of its own files
   ingest/     reading a folder: files, chunks, data profiles and code facts
   index/      building, updating and storing the index, summaries, watching for changes
   llm/        talking to models through llama.cpp or Ollama
@@ -462,6 +490,7 @@ src/antaigent/
 | `config.py` | Holds every setting and its default, and reads `ANTAI_*` environment variable overrides. |
 | `projects.py` | Decides where each project's index is stored under `~/.antai`, and remembers learned folders so commands know which project you mean. |
 | `chats.py` | Saves the app's conversations per project in `chats.db`, beside the index so rebuilds don't erase them. |
+| `self_knowledge.py` | Finds AntAIgent's own folder, keeps the index of its README and code (`itself.db`) up to date, and decides when a question is about AntAIgent ([more](#questions-about-antaigent-itself)). |
 | `__main__.py` | Lets you run the tool as `python -m antaigent` as well as `antai`. |
 | `ingest/walker.py` | Finds the files worth indexing in a folder, applying `.gitignore`, `.antaiignore` and the built-in skip lists. |
 | `ingest/chunking.py` | Splits each file into chunks that keep their line numbers: code by function and class (tree-sitter), Markdown by heading, notebooks by cell, PDFs by page, and other text in line windows. |
@@ -480,7 +509,7 @@ src/antaigent/
 | `llm/embed.py` | Turns chunks and questions into normalized vectors, adding the task prefixes some embedding models expect (such as nomic's `search_document:` and `search_query:`). |
 | `query/retrieval.py` | Runs a meaning-based search and a keyword search, and merges the two rankings into one list of best matches. Without embeddings, only the keyword search runs. |
 | `query/keywords.py` | For indexes without embeddings: asks the chat model which search terms the answer is likely to contain. |
-| `query/context.py` | Gathers everything for one question: the search results, the project overview, relevant summaries, and graph facts about the symbols and files the question names. Used by both `ask` and the app. |
+| `query/context.py` | Gathers everything for one question: the search results, the project overview, relevant summaries, and graph facts about the symbols and files the question names. For a question about AntAIgent, it adds the best excerpts of AntAIgent's own files. Used by both `ask` and the app. |
 | `query/answer.py` | Builds the prompt for the chat model: the instructions, the gathered notes, earlier turns of the conversation, and as many excerpts as fit the context budget. |
 
 **`commands/`**, one file per command:
@@ -488,7 +517,7 @@ src/antaigent/
 | File | What it does |
 |---|---|
 | `learn.py` | `antai learn`: runs the indexer with a progress bar and prints a summary of what changed. |
-| `ask.py` | `antai ask`: gathers context, streams gpt-oss's answer as rendered Markdown, then lists the sources and generation speed. |
+| `ask.py` | `antai ask`: gathers context (bringing AntAIgent's own index up to date first, for a question about AntAIgent), streams gpt-oss's answer as rendered Markdown, then lists the sources and generation speed. |
 | `search.py` | `antai search`: shows what retrieval finds for a query, with each result's rank in the vector and keyword searches, without calling the chat model. |
 | `symbol.py` | `antai symbol`: where a symbol is defined, every place that calls it, and what it calls. |
 | `deps.py` | `antai deps`: a file's imports (and the project files they resolve to) and the files that import it. |
@@ -498,7 +527,7 @@ src/antaigent/
 | `gui.py` | `antai gui`: opens the desktop app. |
 | `status.py` | `antai status`: summarizes a project's index (files, chunks, code graph, summaries, embedding model, last run) and lists skipped files with the reason. |
 | `projects.py` | `antai projects`: lists every learned folder and whether its index still exists. |
-| `doctor.py` | `antai doctor`: checks the model backend, the models, GPU use, the code parsers, and the optional extras (DuckDB, openpyxl, pypdf, watchfiles, PySide6). |
+| `doctor.py` | `antai doctor`: checks the model backend, the models, GPU use, the code parsers, how many of its own files AntAIgent has learned, and the optional extras (DuckDB, openpyxl, pypdf, watchfiles, PySide6). |
 | `setup.py` | `antai setup`: one-time download of the code parsers, plus llama.cpp and its model files (llama.cpp) or a check that Ollama has the models. |
 | `_common.py` | Helpers the commands share: console output, error messages, the `--path` option, and opening the right project's index. |
 
@@ -519,6 +548,7 @@ updates, graph upkeep and search (`test_index_and_search.py`), learning when Oll
 cancelled part way (`test_learn_pipeline.py`), summaries (`test_summarize.py`), the Ollama
 client (`test_ollama.py`), choosing a backend (`test_backends.py`), llama.cpp and its setup, against a fake server, GitHub and Ollama store
 (`test_llamacpp.py`), keyword search without an embedding model (`test_keyword_search.py`),
+answering questions about AntAIgent from its own files (`test_self_knowledge.py`),
 saved chats (`test_chats.py`), watching (`test_watch.py`), the
 commands (`test_cli.py`) and the app (`test_gui.py`, run without a screen). `conftest.py`
 provides the fake embedder that lets them run without Ollama.

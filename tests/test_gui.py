@@ -110,3 +110,47 @@ def test_window_opens_a_project_and_navigates(tmp_path, embedder, qapp, monkeypa
         assert window.ask.turns == []
     finally:
         window.close()
+
+
+def test_answers_about_antaigent_link_to_its_own_files(tmp_path, embedder, qapp, monkeypatch):
+    from antaigent import self_knowledge
+    from antaigent.gui.panels import Turn
+    from antaigent.gui.window import MainWindow
+
+    home, project, own = tmp_path / "home", tmp_path / "project", tmp_path / "antaigent"
+    project.mkdir()
+    (project / "main.py").write_text("def run():\n    return 1\n")
+    own.mkdir()
+    (own / "README.md").write_text("# AntAIgent\n\nAdd folders to .antaiignore to skip them.\n")
+    monkeypatch.setattr(self_knowledge, "own_root", lambda: own)
+    for root, db in ((project, index_path(home, project)), (own, self_knowledge.own_index_path(home))):
+        with Store(db) as store:
+            learn(root, store, embedder)
+    Registry(home).touch(project)
+
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    try:
+        turn = Turn(
+            "How do I make antai skip a folder?", "Add it to `.antaiignore` (`AntAIgent/README.md:3`).",
+            sources=[("AntAIgent/README.md", 1, 3), ("main.py", 1, 2)], done=True,
+        )
+        page = window.ask._turn_html(turn)
+        assert file_link("AntAIgent/README.md", 3, 3) in page  # the citation in the answer
+        assert "2 excerpts (1 from AntAIgent&#x27;s own files)" in page
+
+        window.follow_link(file_link("AntAIgent/README.md", 3, 3))
+        assert window.tabs.currentWidget() is window.file
+        assert window.file.title.text() == "AntAIgent/README.md"
+        assert ".antaiignore" in window.file.code.toPlainText()
+        assert window.file.subtitle.text().startswith("Part of AntAIgent itself")
+
+        # As for the project's files, only those in AntAIgent's own index are opened.
+        (tmp_path / "secret.txt").write_text("password")
+        for bad in ("AntAIgent/../secret.txt", "AntAIgent/missing.md"):
+            window.follow_link(file_link(bad, 1, 2))
+            assert window.file.path == "AntAIgent/README.md" and "password" not in window.file.code.toPlainText()
+
+        window.follow_link(file_link("main.py", 1, 2))  # the project's own files still open
+        assert window.file.title.text() == "main.py"
+    finally:
+        window.close()

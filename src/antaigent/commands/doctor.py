@@ -4,7 +4,9 @@ import importlib.util
 
 import typer
 
+from .. import self_knowledge
 from ..config import Settings
+from ..index.store import Store
 from ..ingest.chunking import CODE_LANGUAGES
 from ..llm.backend import BACKEND_NAMES, ModelError, open_backend
 from ._common import installed_grammars
@@ -43,6 +45,15 @@ def doctor() -> None:
         _line("warn", f"Code parsers not installed for: {', '.join(missing_parsers)}. Run: antai setup")
     else:
         _line("ok", "Code parsers installed")
+
+    own = self_knowledge.own_root()
+    db = self_knowledge.own_index_path(settings.home)
+    if db.exists():
+        with Store(db) as store:
+            files = store.stats()["files_indexed"]
+        _line("ok", f"AntAIgent's own files: {files} learned from {own}, for questions about AntAIgent")
+    else:
+        _line("info", f"AntAIgent's own files ({own}) are learned the first time you ask about AntAIgent")
 
     extras = [
         ("duckdb", "data file profiling (CSV, Parquet, Excel)", "uv pip install duckdb"),

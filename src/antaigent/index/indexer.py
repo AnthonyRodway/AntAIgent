@@ -285,9 +285,11 @@ def learn(
     chunk_chars: int = 2400,
     full: bool = False,
     progress: ProgressFn | None = None,
+    select: Callable[[str], bool] | None = None,
 ) -> LearnReport:
     """Bring the index up to date with the folder. With `embedder` None the chunks get no
-    embeddings, and search uses keywords only."""
+    embeddings, and search uses keywords only. `select`, given a file's path relative to
+    `root`, says whether to learn it; files it turns down are left out of the index."""
     started = time.perf_counter()
     report = LearnReport()
 
@@ -298,7 +300,7 @@ def learn(
         store.set_meta("signature", signature)
 
     known = store.files()
-    files = list(walk(root))
+    files = [f for f in walk(root) if select is None or select(f.rel)]
     report.scanned = len(files)
     seen = {f.rel for f in files}
     removed = sorted(set(known) - seen)

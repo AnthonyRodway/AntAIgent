@@ -37,7 +37,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import self_knowledge
 from ..chats import SavedTurn, make_title
+from ..index.store import Store
 from ..index.summarize import file_text
 from ..ingest.chunking import page_number
 from ..ingest.pdf import PDF_EXTENSIONS
@@ -107,6 +109,7 @@ class Turn(SavedTurn):
     done: bool = False
     html: str = ""
     terms: str = ""  # search terms the chat model suggested; not saved with the chat
+    learning: str = ""  # progress learning AntAIgent's own files, shown while that runs
 
     @classmethod
     def restore(cls, saved: SavedTurn) -> Turn:
@@ -273,6 +276,9 @@ class AskPanel(QWidget):
             turn.graph = payload.symbols + payload.files
             turn.summaries = payload.summaries
             turn.terms = payload.terms
+        elif kind == "learning":
+            done, total = payload
+            turn.learning = f"Learning AntAIgent's own files ({done}/{total})..."
         elif kind == "thinking":
             turn.thinking += payload
         elif kind == "content":
@@ -362,8 +368,9 @@ class AskPanel(QWidget):
             f"<tr><td>{question}</td></tr></table>"
         ]
         meta = []
+        own = [path for path, _, _ in turn.sources if path.startswith(self_knowledge.PREFIX)]
         if turn.sources:
-            meta.append(f"{len(turn.sources)} excerpts")
+            meta.append(f"{len(turn.sources)} excerpts" + (f" ({len(own)} from AntAIgent's own files)" if own else ""))
         if turn.graph:
             meta.append("graph: " + ", ".join(turn.graph))
         if turn.summaries:
@@ -377,9 +384,10 @@ class AskPanel(QWidget):
                 f'<p style="color: {theme.muted}; font-style: italic;">{esc(turn.thinking).replace(chr(10), "<br>")}</p>'
             )
         if turn.answer:
-            out.append(markdown_html(turn.answer, theme, self.main.paths))
+            # Citations of AntAIgent's own files become links too, as File can open them.
+            out.append(markdown_html(turn.answer, theme, self.main.paths | set(own)))
         elif not turn.done and not turn.error:
-            status = "Thinking..." if turn.sources else "Searching the index..."
+            status = "Thinking..." if turn.sources else (turn.learning or "Searching the index...")
             out.append(f"<p>{muted(status, theme)}</p>")
         if turn.error:
             out.append(f'<p style="color: #d1242f;"><b>Error:</b> {esc(turn.error)}</p>')
@@ -576,30 +584,16 @@ class FilePanel(QWidget):
             self.code.mark_lines(self._lines(mark))
             return True
         record = store.file(path)
+        if record is None and path.startswith(self_knowledge.PREFIX):
+            return self._open_own(path, mark)
         if record is None:
             # Links can come from model output, so only files the index knows are opened:
             # never "../" or absolute paths that lead elsewhere on the machine.
             self.main.statusBar().showMessage(f"{path} isn't a file in this project's index.", 6000)
             return False
-        chunks = store.chunks_for_file(path)
-        kind = chunks[0].kind if chunks else ""
-        notes = []
+        text, kind, notes = self._show(path, root / path, store.chunks_for_file(path), mark)
         if record.status != "indexed":
-            notes.append(record.status)
-        if kind in ("data", "notebook"):
-            text = file_text(chunks)
-            notes.append("data profile" if kind == "data" else "notebook cells")
-            self.code.set_code(text, mark=None)
-        elif posixpath.splitext(path)[1].lower() in PDF_EXTENSIONS:
-            kind = "pdf"
-            text = file_text(chunks) or "(No text was read from this PDF.)"
-            notes.append("text read from the PDF")
-            self.code.set_code(text, mark=page_lines(text, mark))
-        else:
-            text, note = self._read(root / path, chunks)
-            if note:
-                notes.append(note)
-            self.code.set_code(text, path, mark=mark)
+            notes.insert(0, record.status)
         notes.insert(0, f"{record.size / 1000:,.1f} KB, {record.n_chunks} chunks")
         try:
             if (root / path).stat().st_mtime != record.mtime:
@@ -611,6 +605,49 @@ class FilePanel(QWidget):
         self.subtitle.setText(" | ".join(notes))
         self.info.setHtml(_page(self.main.theme, self._info(path)))
         return True
+
+    def _open_own(self, path: str, mark: tuple[int, int] | None) -> bool:
+        """Show one of AntAIgent's own files, cited in an answer about AntAIgent. As for the
+        project's files, only those in its index are opened."""
+        rel = path[len(self_knowledge.PREFIX):]
+        root = self_knowledge.own_root()
+        db = self_knowledge.own_index_path(self.main.settings.home)
+        record, chunks, summary = None, [], None
+        if db.exists():
+            with Store(db) as own:
+                record = own.file(rel)
+                if record is not None:
+                    chunks, summary = own.chunks_for_file(rel), own.get_summary("file", rel)
+        if record is None:
+            self.main.statusBar().showMessage(f"{path} isn't one of AntAIgent's own files.", 6000)
+            return False
+        text, kind, notes = self._show(rel, root / rel, chunks, mark)
+        self.path, self._kind, self._text = path, kind, text
+        theme = self.main.theme
+        self.title.setText(path)
+        self.subtitle.setText(" | ".join([f"Part of AntAIgent itself, in {root}", *notes]))
+        about = (
+            markdown_html(summary.text, theme) if summary
+            else f"<p>{muted('AntAIgent learns its own files, so it can answer questions about itself.', theme)}</p>"
+        )
+        self.info.setHtml(_page(theme, _heading("Summary" if summary else "AntAIgent's own file") + about))
+        return True
+
+    def _show(self, path: str, full_path, chunks, mark: tuple[int, int] | None) -> tuple[str, str, list[str]]:
+        """Show a file's text with `mark` highlighted. Returns the text, its kind ("pdf" for
+        any PDF) and notes on what is shown."""
+        kind = chunks[0].kind if chunks else ""
+        if kind in ("data", "notebook"):
+            text = file_text(chunks)
+            self.code.set_code(text, mark=None)
+            return text, kind, ["data profile" if kind == "data" else "notebook cells"]
+        if posixpath.splitext(path)[1].lower() in PDF_EXTENSIONS:
+            text = file_text(chunks) or "(No text was read from this PDF.)"
+            self.code.set_code(text, mark=page_lines(text, mark))
+            return text, "pdf", ["text read from the PDF"]
+        text, note = self._read(full_path, chunks)
+        self.code.set_code(text, path, mark=mark)
+        return text, kind, [note] if note else []
 
     def _lines(self, mark: tuple[int, int] | None) -> tuple[int, int] | None:
         """A citation's span as lines of the shown text: PDF citations give pages, and

@@ -20,6 +20,12 @@ Cite summaries and graph facts by the file path or location they give.
 - When you show code, quote it exactly as it appears in the excerpts.
 - Be direct and concise. Use Markdown."""
 
+# Added when the question is about AntAIgent, and excerpts of its own files are included.
+ITSELF_PROMPT = """\
+- Excerpts whose path starts with `AntAIgent/` are from your own files: AntAIgent's README \
+and code. They are included because the question is about AntAIgent. Use them for how \
+AntAIgent is set up, used, configured or built, and the other excerpts for the project."""
+
 MAX_HISTORY_ANSWER = 2_000
 
 
@@ -40,11 +46,13 @@ def build_messages(
     *,
     notes: Sequence[tuple[str, str]] = (),
     history: Sequence[tuple[str, str]] = (),
+    itself: bool = False,
 ) -> tuple[list[dict[str, str]], list[Hit]]:
     """Pack the notes, then the best excerpts that fit in the context budget.
 
     `notes` are (title, text) sections such as the project overview; `history` is
-    earlier (question, answer) pairs from the same conversation.
+    earlier (question, answer) pairs from the same conversation; `itself` says that some
+    excerpts are from AntAIgent's own files.
     Returns the messages and the hits that were used."""
     sections = [f"Project: {project}"]
     total = 0
@@ -66,7 +74,7 @@ def build_messages(
         sections.append("Excerpts, most relevant first:\n\n" + "\n\n".join(blocks))
     sections.append(f"Question: {question}")
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": f"{SYSTEM_PROMPT}\n{ITSELF_PROMPT}" if itself else SYSTEM_PROMPT}]
     for earlier_question, earlier_answer in history:
         answer = earlier_answer if len(earlier_answer) <= MAX_HISTORY_ANSWER else earlier_answer[:MAX_HISTORY_ANSWER] + "..."
         messages.append({"role": "user", "content": earlier_question})

@@ -3,11 +3,14 @@
 That is the excerpts from hybrid search, plus (when the index has them) the project
 overview, the most relevant file and folder summaries, and code-graph facts about any
 symbols or files the question names: where they are defined, what calls them, and
-what imports what.
+what imports what. For a question about AntAIgent itself, excerpts of AntAIgent's own
+files are added too.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -18,10 +21,13 @@ from ..index.store import STOPWORDS, Store, StoredChunk, SymbolRow
 from ..ingest.chunking import CODE_LANGUAGES, DOC_EXTENSIONS, NOTEBOOK_EXTENSIONS
 from ..ingest.pdf import PDF_EXTENSIONS
 from ..ingest.profiling import PROFILE_EXTENSIONS
+from ..self_knowledge import PREFIX, search_terms
 from .answer import build_messages
 from .keywords import CompleteFn, suggest_terms
 from .retrieval import Hit, QueryEmbedder, search
 
+# Excerpts of AntAIgent's own files for a question about it: half of k, and at least this many.
+MIN_OWN_HITS = 3
 MAX_SYMBOLS = 3
 MAX_FILES = 2
 MAX_CALLERS = 12
@@ -52,6 +58,7 @@ class Context:
     files: list[str] = field(default_factory=list)  # files recognised in the question
     summaries: list[str] = field(default_factory=list)  # paths whose summaries were included
     terms: str = ""  # search terms the chat model suggested (indexes without embeddings)
+    own_excerpts: int = 0  # how many of the hits are from AntAIgent's own files
 
 
 def _looks_like_code(token: str, marker: str | None) -> bool:
@@ -187,14 +194,21 @@ def gather(
     context_chars: int,
     history: Sequence[tuple[str, str]] = (),
     complete: CompleteFn | None = None,
+    own: Store | None = None,
 ) -> Context:
     """`complete` runs the chat model. In an index without embeddings it is asked for
-    search terms first, since keyword search alone misses answers worded differently."""
+    search terms first, since keyword search alone misses answers worded differently.
+
+    `own` is the index of AntAIgent's own files, for a question about AntAIgent (see
+    self_knowledge.own_index). Its best excerpts take turns with the project's, named
+    `AntAIgent/<path>` so they can't be mistaken for the project's files."""
     query = search_text(question, history)
     ids, _ = store.vectors()
     vector = embedder.embed_query(query) if len(ids) and embedder is not None else None
     terms = suggest_terms(complete, query) if complete is not None and not len(ids) else ""
-    hits = search(store, embedder, f"{query}\n{terms}" if terms else query, k, vector=vector)
+    searched = f"{query}\n{terms}" if terms else query
+    hits = search(store, embedder, searched, k, vector=vector)
+    own_hits = _own_hits(own, embedder, searched, k, vector) if own is not None else []
 
     symbols = recognise_symbols(store, query)
     files = recognise_files(store, query)
@@ -220,6 +234,9 @@ def gather(
     overview = store.get_summary("project", "")
     if overview is not None:
         notes.append(("Project overview", _truncate(overview.text, OVERVIEW_CHARS)))
+    own_overview = own.get_summary("project", "") if own is not None and own_hits else None
+    if own_overview is not None:
+        notes.append(("Overview of AntAIgent itself", _truncate(own_overview.text, OVERVIEW_CHARS)))
     if graph_lines:
         notes.append(("Code graph facts (static analysis; may be incomplete)", _truncate("\n".join(graph_lines), GRAPH_CHARS)))
 
@@ -240,5 +257,18 @@ def gather(
     if summary_lines:
         notes.append(("Summaries of relevant files and folders", _truncate("\n".join(summary_lines), SUMMARY_CHARS)))
 
-    messages, used = build_messages(question, hits, project, context_chars, notes=notes, history=history)
-    return Context(messages, used, symbols, files, used_summaries, terms)
+    # Taking turns, own first, keeps the best of both within the context budget.
+    if own_hits:
+        hits = [h for pair in itertools.zip_longest(own_hits, hits) for h in pair if h is not None]
+    messages, used = build_messages(
+        question, hits, project, context_chars, notes=notes, history=history, itself=bool(own_hits)
+    )
+    own_ids = {id(h) for h in own_hits}
+    return Context(messages, used, symbols, files, used_summaries, terms, sum(id(h) in own_ids for h in used))
+
+
+def _own_hits(own: Store, embedder: QueryEmbedder | None, query: str, k: int, vector: np.ndarray | None) -> list[Hit]:
+    """The best excerpts of AntAIgent's own files, their paths starting with PREFIX. The
+    keyword search leaves out AntAIgent's name, which all of them match."""
+    found = search(own, embedder, search_terms(query), max(MIN_OWN_HITS, k // 2), vector=vector)
+    return [dataclasses.replace(h, chunk=dataclasses.replace(h.chunk, path=PREFIX + h.chunk.path)) for h in found]

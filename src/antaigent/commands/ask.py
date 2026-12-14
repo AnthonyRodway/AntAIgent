@@ -1,5 +1,7 @@
-"""`antai ask`: answer a question from the project's index, streaming the reply."""
+"""`antai ask`: answer a question from the project's index, streaming the reply. A question
+about AntAIgent itself is also answered from AntAIgent's own files."""
 
+from contextlib import nullcontext
 from typing import Annotated, Any, Optional
 
 import typer
@@ -14,6 +16,7 @@ from ..llm.backend import Backend, ModelError
 from ..llm.embed import make_embedder
 from ..query.context import gather
 from ..query.retrieval import Hit
+from ..self_knowledge import own_index
 from ._common import ProjectOption, connect, console, fail, open_project
 
 
@@ -31,16 +34,26 @@ def ask(
     chat_model = model or settings.chat_model
     client = connect(settings, settings.embedding, chat_model)
     root, store = open_project(settings, path)
+    embedder = make_embedder(client, settings)
     with store:
         try:
-            with console.status("Searching the index..."):
-                context = gather(
-                    store, make_embedder(client, settings), question,
-                    project=root.name, k=k or settings.top_k, context_chars=settings.context_chars,
-                    complete=lambda messages, max_tokens: client.complete(
-                        chat_model, messages, think=settings.think, max_tokens=max_tokens
-                    )[0],
-                )
+            with console.status("Searching the index...") as status:
+
+                def learning(done: int, total: int, current: str) -> None:
+                    if total:  # only shown when some of AntAIgent's files changed
+                        status.update(f"Learning AntAIgent's own files ({done}/{total})...")
+
+                own = own_index(settings, embedder, question, root, learning)
+                with nullcontext() if own is None else own:
+                    status.update("Searching the index...")
+                    context = gather(
+                        store, embedder, question,
+                        project=root.name, k=k or settings.top_k, context_chars=settings.context_chars,
+                        complete=lambda messages, max_tokens: client.complete(
+                            chat_model, messages, think=settings.think, max_tokens=max_tokens
+                        )[0],
+                        own=own,
+                    )
         except ModelError as exc:
             fail(str(exc))
     if not context.hits:
@@ -49,6 +62,8 @@ def ask(
     if context.terms:
         console.print(f"[dim]Searched for: {escape(context.terms)}[/]", highlight=False)
     extras = [f"{len(context.hits)} excerpts"]
+    if context.own_excerpts:
+        extras[0] += f" ({context.own_excerpts} from AntAIgent's own files)"
     if context.symbols or context.files:
         extras.append("graph: " + ", ".join(context.symbols + context.files))
     if context.summaries:

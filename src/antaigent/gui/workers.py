@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,9 @@ from ..index.watch import watch
 from ..llm.backend import Backend, open_backend
 from ..llm.embed import make_embedder
 from ..projects import Registry, index_path
-from ..query.context import gather
+from ..query.context import gather, search_text
 from ..query.retrieval import search
+from ..self_knowledge import own_index
 
 
 class Cancelled(Exception):
@@ -118,15 +120,23 @@ def summarize_job(settings: Settings, root: Path):
 def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tuple[str, str]], think: str):
     def run(task: Task):
         with _client(settings, settings.embedding, settings.chat_model) as client:
+            embedder = make_embedder(client, settings)
 
             def complete(messages: list[dict[str, str]], max_tokens: int | None) -> str:
                 return client.complete(settings.chat_model, messages, think=settings.think, max_tokens=max_tokens)[0]
 
-            with Store(index_path(settings.home, root)) as store:
+            def learning(done: int, total: int, current: str) -> None:
+                if total:  # only when some of AntAIgent's own files changed
+                    task.event.emit("learning", (done, total))
+
+            # A short or referring follow-up ("and how do I turn it off?") is about AntAIgent
+            # when the question it follows was: it's searched together with that question.
+            own = own_index(settings, embedder, search_text(question, history), root, learning)
+            with nullcontext() if own is None else own, Store(index_path(settings.home, root)) as store:
                 context = gather(
-                    store, make_embedder(client, settings), question,
+                    store, embedder, question,
                     project=root.name, k=settings.top_k, context_chars=settings.context_chars, history=history,
-                    complete=complete,
+                    complete=complete, own=own,
                 )
             task.event.emit("context", context)
             if not context.hits:
