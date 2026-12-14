@@ -12,7 +12,7 @@ from antaigent.llm.ollama import Ollama
 def test_each_backend_has_its_own_default_models(monkeypatch):
     for name in ("ANTAI_BACKEND", "ANTAI_CHAT_MODEL", "ANTAI_EMBED_MODEL"):
         monkeypatch.delenv(name, raising=False)
-    assert (Settings().backend, Settings().think) == ("ollama", "low")
+    assert (Settings().backend, Settings().think) == ("llamacpp", "high")
     llamacpp = Settings(backend=" LlamaCpp")
     assert (llamacpp.backend, llamacpp.chat_model, llamacpp.embed_model) == ("llamacpp", "gpt-oss-20b", "nomic-embed-text")
     ollama = Settings(backend=" Ollama")

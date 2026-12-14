@@ -23,7 +23,7 @@ DEFAULT_MODELS = {
 class Settings:
     # Where the models run: "llamacpp" (llama.cpp's server, started by AntAIgent) or "ollama"
     # (the Ollama app). Each backend has its own model names.
-    backend: str = "ollama"
+    backend: str = "llamacpp"
     ollama_url: str = "http://127.0.0.1:11434"
     # llama.cpp only: the llama-server program; "" means the newest one `antai setup` put in
     # ANTAI_HOME/llama.cpp.
@@ -38,7 +38,7 @@ class Settings:
     summary_model: str = ""
     # Reasoning effort for models that support levels (gpt-oss: low | medium | high).
     # "true"/"false" toggle thinking on other models; "" leaves it to the model's default.
-    think: str = "low"
+    think: str = "high"
     num_ctx: int = 16384
     keep_alive: str = "30m"
     home: Path = Path.home() / ".antai"
