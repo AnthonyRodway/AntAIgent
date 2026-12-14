@@ -1,4 +1,4 @@
-"""Turn text into unit-length vectors with an Ollama embedding model."""
+"""Turn text into unit-length vectors with the backend's embedding model."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from .ollama import Ollama
+from .backend import Backend
 
 # Some embedding models are trained with task prefixes and retrieve noticeably
 # worse without them: (prefix for documents, prefix for queries).
@@ -26,20 +26,19 @@ def _normalize(matrix: np.ndarray) -> np.ndarray:
 
 
 class Embedder:
-    def __init__(self, client: Ollama, model: str, keep_alive: str = "30m", batch_size: int = 32):
+    def __init__(self, client: Backend, model: str, batch_size: int = 32):
         self.client = client
         self.model = model
-        self.keep_alive = keep_alive
         self.batch_size = batch_size
         self._doc_prefix, self._query_prefix = next(
             (p for name, p in _PREFIXES.items() if model.startswith(name)), ("", "")
         )
 
     def _embed(self, texts: list[str]) -> np.ndarray:
-        rows: list[list[float]] = []
+        rows: list[Sequence[float]] = []
         for i in range(0, len(texts), self.batch_size):
             batch = [t[:MAX_INPUT_CHARS] for t in texts[i : i + self.batch_size]]
-            rows.extend(self.client.embed(self.model, batch, self.keep_alive))
+            rows.extend(self.client.embed(self.model, batch))
         return _normalize(np.asarray(rows, dtype=np.float32))
 
     def embed_documents(self, texts: Sequence[str]) -> np.ndarray:

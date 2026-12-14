@@ -7,10 +7,10 @@ from rich.table import Table
 from rich.text import Text
 
 from ..config import Settings
+from ..llm.backend import ModelError
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama, OllamaError
 from ..query.retrieval import search as hybrid_search
-from ._common import ProjectOption, console, fail, open_project, require_models
+from ._common import ProjectOption, connect, console, fail, open_project
 
 
 def search(
@@ -20,13 +20,12 @@ def search(
 ) -> None:
     """Show the excerpts a query retrieves, without asking the model. Handy for checking retrieval."""
     settings = Settings.from_env()
-    client = Ollama(settings.ollama_url)
-    require_models(client, settings.embed_model)
+    client = connect(settings, settings.embed_model)
     root, store = open_project(settings, path)
     with store:
         try:
-            hits = hybrid_search(store, Embedder(client, settings.embed_model, settings.keep_alive), query, k)
-        except OllamaError as exc:
+            hits = hybrid_search(store, Embedder(client, settings.embed_model, settings.embed_batch), query, k)
+        except ModelError as exc:
             fail(str(exc))
     table = Table(title=str(root), title_justify="left", caption="Vector/Keyword: rank in each search before fusion")
     table.add_column("#", justify="right")

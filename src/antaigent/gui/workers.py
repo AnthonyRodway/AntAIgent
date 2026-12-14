@@ -18,8 +18,8 @@ from ..index.indexer import learn
 from ..index.store import Store
 from ..index.summarize import summarize
 from ..index.watch import watch
+from ..llm.backend import Backend, open_backend
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama, has_model
 from ..projects import Registry, index_path
 from ..query.context import gather
 from ..query.retrieval import search
@@ -60,26 +60,25 @@ class Task(QThread):
             self.succeeded.emit(result)
 
 
-def _client(settings: Settings, *models: str) -> Ollama:
-    """A client for Ollama, after checking it has `models`. Use it in a `with` block."""
-    client = Ollama(settings.ollama_url)
+def _client(settings: Settings, *models: str) -> Backend:
+    """A client for the model backend, after checking it has `models`. Use it in a `with` block."""
+    client = open_backend(settings)
     try:
-        available = client.models()
+        missing = client.missing(models)
     except Exception:
         client.close()
         raise
-    missing = [m for m in dict.fromkeys(models) if not has_model(available, m)]
     if missing:
         client.close()
         raise RuntimeError(
-            f"Ollama doesn't have {', '.join(missing)} yet. Download with: "
-            + "; ".join(f"ollama pull {m}" for m in missing)
+            f"{client.name} doesn't have {', '.join(missing)} yet. Download with: "
+            + "; ".join(client.download_commands(missing))
         )
     return client
 
 
-def _embedder(settings: Settings, client: Ollama) -> Embedder:
-    return Embedder(client, settings.embed_model, settings.keep_alive, settings.embed_batch)
+def _embedder(settings: Settings, client: Backend) -> Embedder:
+    return Embedder(client, settings.embed_model, settings.embed_batch)
 
 
 def learn_job(settings: Settings, root: Path, full: bool = False):
@@ -106,10 +105,7 @@ def summarize_job(settings: Settings, root: Path):
         with _client(settings, settings.embed_model, settings.summarizer) as client:
 
             def complete(messages: list[dict[str, str]]) -> str:
-                return client.complete(
-                    settings.summarizer, messages,
-                    think=settings.think, num_ctx=settings.num_ctx, keep_alive=settings.keep_alive,
-                )[0]
+                return client.complete(settings.summarizer, messages, think=settings.think)[0]
 
             with Store(index_path(settings.home, root)) as store:
                 return summarize(
@@ -133,17 +129,14 @@ def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tup
             task.event.emit("context", context)
             if not context.hits:
                 raise RuntimeError("The index is empty, so there's nothing to answer from.")
-            stream = client.chat(
-                settings.chat_model, context.messages,
-                think=think, num_ctx=settings.num_ctx, keep_alive=settings.keep_alive,
-            )
+            stream = client.chat(settings.chat_model, context.messages, think=think)
             try:
                 for kind, payload in stream:
                     if task.stopping:
                         break
                     task.event.emit(kind, payload)
             finally:
-                stream.close()  # closing the HTTP stream makes Ollama stop generating
+                stream.close()  # closing the stream makes the model stop generating
 
     return run
 
@@ -158,8 +151,14 @@ def search_job(settings: Settings, root: Path, query: str, k: int):
 
 def status_job(settings: Settings):
     def run(task: Task):
-        with Ollama(settings.ollama_url, timeout=10) as client:
-            return {"version": client.version(), "models": client.models(), "running": client.running()}
+        with open_backend(settings, timeout=10) as client:
+            missing = client.missing([settings.chat_model, settings.embed_model])
+            return {
+                "version": client.version(),
+                "missing": missing,
+                "download": client.download_commands(missing) if missing else [],
+                "loaded": client.loaded(),
+            }
 
     return run
 
@@ -169,13 +168,13 @@ def warm_up(settings: Settings) -> threading.Thread:
     answered without waiting for them: a cold start of a 20B model takes 10-20 seconds.
 
     A daemon thread rather than a Task: it touches no Qt objects, reports nothing, and
-    mustn't keep the app open while Ollama finishes loading."""
+    mustn't keep the app open while the backend finishes loading."""
 
     def run() -> None:
         try:
-            with Ollama(settings.ollama_url) as client:
-                client.embed(settings.embed_model, [], settings.keep_alive)
-                client.load(settings.chat_model, keep_alive=settings.keep_alive, num_ctx=settings.num_ctx)
+            with open_backend(settings) as client:
+                client.embed(settings.embed_model, [])
+                client.load(settings.chat_model)
         except Exception:  # only a head start: the question itself loads whatever is missing
             pass
 

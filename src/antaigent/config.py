@@ -7,12 +7,29 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# The chat and embedding models each backend uses unless ANTAI_CHAT_MODEL / ANTAI_EMBED_MODEL say otherwise.
+DEFAULT_MODELS = {
+    "ollama": ("gpt-oss:20b", "nomic-embed-text"),
+    # Model files in ANTAI_HOME/models: gpt-oss-20b.gguf and nomic-embed-text.gguf, the same
+    # files Ollama uses, so indexes built with Ollama keep working.
+    "llamacpp": ("gpt-oss-20b", "nomic-embed-text"),
+}
+
 
 @dataclass(frozen=True)
 class Settings:
+    # Where the models run: "llamacpp" (llama.cpp's server, started by AntAIgent) or "ollama"
+    # (the Ollama app). Each backend has its own model names.
+    backend: str = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
-    chat_model: str = "gpt-oss:20b"
-    embed_model: str = "nomic-embed-text"
+    # llama.cpp only: the llama-server program; "" means the newest one `antai setup` put in
+    # ANTAI_HOME/llama.cpp.
+    llama_server: str = ""
+    # llama.cpp only: a folder (a network share, say) that `antai setup` copies model files from.
+    model_source: str = ""
+    # "" means the backend's default, from DEFAULT_MODELS.
+    chat_model: str = ""
+    embed_model: str = ""
     # Model that writes file, folder and project summaries; "" means the chat model.
     summary_model: str = ""
     # Reasoning effort for models that support levels (gpt-oss: low | medium | high).
@@ -28,6 +45,15 @@ class Settings:
     top_k: int = 12
     # Must leave room inside num_ctx for the question, the model's reasoning and its answer.
     context_chars: int = 30_000
+
+    def __post_init__(self) -> None:
+        backend = self.backend.strip().lower()
+        if backend not in DEFAULT_MODELS:
+            raise ValueError(f"ANTAI_BACKEND must be one of {', '.join(DEFAULT_MODELS)}, not {self.backend!r}")
+        chat, embed = DEFAULT_MODELS[backend]
+        object.__setattr__(self, "backend", backend)  # frozen: set during construction only
+        object.__setattr__(self, "chat_model", self.chat_model or chat)
+        object.__setattr__(self, "embed_model", self.embed_model or embed)
 
     @classmethod
     def from_env(cls) -> Settings:

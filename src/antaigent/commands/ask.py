@@ -10,18 +10,18 @@ from rich.table import Table
 from rich.text import Text
 
 from ..config import Settings
+from ..llm.backend import Backend, ModelError
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama, OllamaError
 from ..query.context import gather
 from ..query.retrieval import Hit
-from ._common import ProjectOption, console, fail, open_project, require_models
+from ._common import ProjectOption, connect, console, fail, open_project
 
 
 def ask(
     question: Annotated[str, typer.Argument(help="Your question, in quotes.")],
     path: ProjectOption = None,
     k: Annotated[Optional[int], typer.Option("--k", "-k", min=1, help="How many excerpts to retrieve.")] = None,
-    model: Annotated[Optional[str], typer.Option("--model", "-m", help="Ollama chat model to answer with.")] = None,
+    model: Annotated[Optional[str], typer.Option("--model", "-m", help="Chat model to answer with.")] = None,
     think: Annotated[Optional[str], typer.Option("--think", help="Reasoning effort: low, medium or high.")] = None,
     show_thinking: Annotated[bool, typer.Option("--show-thinking", help="Print the model's reasoning too.")] = False,
     sources: Annotated[bool, typer.Option("--sources/--no-sources", help="List the excerpts given to the model.")] = True,
@@ -29,18 +29,17 @@ def ask(
     """Answer a question from what was learned about the project."""
     settings = Settings.from_env()
     chat_model = model or settings.chat_model
-    client = Ollama(settings.ollama_url)
-    require_models(client, settings.embed_model, chat_model)
+    client = connect(settings, settings.embed_model, chat_model)
     root, store = open_project(settings, path)
     with store:
-        embedder = Embedder(client, settings.embed_model, settings.keep_alive, settings.embed_batch)
+        embedder = Embedder(client, settings.embed_model, settings.embed_batch)
         try:
             with console.status("Searching the index..."):
                 context = gather(
                     store, embedder, question,
                     project=root.name, k=k or settings.top_k, context_chars=settings.context_chars,
                 )
-        except OllamaError as exc:
+        except ModelError as exc:
             fail(str(exc))
     if not context.hits:
         fail("The index is empty, so there's nothing to answer from. Check `antai status`.")
@@ -53,9 +52,9 @@ def ask(
     console.print(f"[dim]{escape(f'{root} | ' + ' | '.join(extras) + f' | {chat_model}')}[/]", highlight=False)
     try:
         stats = _stream_answer(
-            client, chat_model, context.messages, settings, think if think is not None else settings.think, show_thinking
+            client, chat_model, context.messages, think if think is not None else settings.think, show_thinking
         )
-    except OllamaError as exc:
+    except ModelError as exc:
         fail(str(exc))
     if sources:
         _print_sources(context.hits)
@@ -63,7 +62,7 @@ def ask(
 
 
 def _stream_answer(
-    client: Ollama, model: str, messages: list[dict[str, str]], settings: Settings, think: str, show_thinking: bool
+    client: Backend, model: str, messages: list[dict[str, str]], think: str, show_thinking: bool
 ) -> dict[str, Any]:
     answer = ""
     stats: dict[str, Any] = {}
@@ -72,9 +71,7 @@ def _stream_answer(
     status.start()
     live: Optional[Live] = None
     try:
-        for kind, payload in client.chat(
-            model, messages, think=think, num_ctx=settings.num_ctx, keep_alive=settings.keep_alive
-        ):
+        for kind, payload in client.chat(model, messages, think=think):
             if kind == "thinking" and show_thinking:
                 if not reasoning_shown:
                     status.stop()

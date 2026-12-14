@@ -232,7 +232,7 @@ class AskPanel(QWidget):
         self.stop.setEnabled(busy)
 
     def _warm_up(self) -> None:
-        """Have Ollama load the models while a question is typed, so the answer doesn't
+        """Have the backend load the models while a question is typed, so the answer doesn't
         also wait for them to load."""
         now = time.monotonic()
         if self.main.root is None or not self.input.toPlainText().strip() or now - self._warmed_at < WARM_UP_SECONDS:

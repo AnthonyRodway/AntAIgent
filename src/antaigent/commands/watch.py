@@ -13,10 +13,10 @@ from ..index.indexer import learn as learn_folder
 from ..index.store import Store
 from ..index.summarize import summarize as summarize_project
 from ..index.watch import watch as watch_folder
+from ..llm.backend import ModelError
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama, OllamaError
 from ..projects import Registry, index_path
-from ._common import console, fail, require_models
+from ._common import connect, console, fail
 from .summarize import make_completer
 
 
@@ -40,9 +40,8 @@ def watch(
     root = path or registry.resolve(None)
     if root is None:
         fail("No folders learned yet. Run: antai watch <folder>")
-    client = Ollama(settings.ollama_url)
-    require_models(client, settings.embed_model, *([settings.summarizer] if summarize else []))
-    embedder = Embedder(client, settings.embed_model, settings.keep_alive, settings.embed_batch)
+    client = connect(settings, settings.embed_model, *([settings.summarizer] if summarize else []))
+    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
     complete = make_completer(client, settings) if summarize else None
 
     def update() -> None:
@@ -66,7 +65,7 @@ def watch(
                             f"{', overview' if summary.project else ''} [dim]({summary.seconds:.0f}s)[/]",
                             highlight=False,
                         )
-        except OllamaError as exc:
+        except ModelError as exc:
             console.print(f"[dim]{stamp}[/]  [red]{escape(str(exc))}[/]", highlight=False)
 
     console.print(f"Watching [bold]{escape(str(root))}[/]. Press Ctrl+C to stop.", highlight=False)

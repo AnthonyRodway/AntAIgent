@@ -17,18 +17,16 @@ from rich.progress import (
 from ..config import Settings
 from ..index.summarize import SummaryReport
 from ..index.summarize import summarize as summarize_project
+from ..llm.backend import Backend
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama
-from ._common import ProjectOption, console, fail, open_project, require_models, short
+from ._common import ProjectOption, connect, console, fail, open_project, short
 
 
-def make_completer(client: Ollama, settings: Settings):
+def make_completer(client: Backend, settings: Settings):
     model = settings.summarizer
 
     def complete(messages: list[dict[str, str]]) -> str:
-        return client.complete(
-            model, messages, think=settings.think, num_ctx=settings.num_ctx, keep_alive=settings.keep_alive
-        )[0]
+        return client.complete(model, messages, think=settings.think)[0]
 
     return complete
 
@@ -42,10 +40,9 @@ def summarize(
     Takes a few seconds per file the first time; after that only changed files and the
     folders above them are redone. `ask` uses the summaries for broad questions."""
     settings = Settings.from_env()
-    client = Ollama(settings.ollama_url)
-    require_models(client, settings.embed_model, settings.summarizer)
+    client = connect(settings, settings.embed_model, settings.summarizer)
     root, store = open_project(settings, path)
-    embedder = Embedder(client, settings.embed_model, settings.keep_alive, settings.embed_batch)
+    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
     console.print(f"Summarizing [bold]{escape(str(root))}[/] with {escape(settings.summarizer)}", highlight=False)
     progress = Progress(
         SpinnerColumn(), TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(),

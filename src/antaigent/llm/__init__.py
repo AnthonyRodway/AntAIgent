@@ -1,1 +1,1 @@
-"""Talking to local models through Ollama: chat and embeddings."""
+"""Talking to the models, chat and embeddings, through llama.cpp or Ollama (see backend.py)."""

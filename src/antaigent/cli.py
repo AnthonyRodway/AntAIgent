@@ -21,7 +21,7 @@ from .commands.symbol import symbol
 from .commands.watch import watch
 
 app = typer.Typer(
-    help="AntAIgent: learn a folder of code or data, then ask questions about it. Runs entirely on this machine via Ollama.",
+    help="AntAIgent: learn a folder of code or data, then ask questions about it. Runs entirely on this machine via llama.cpp or Ollama.",
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_show_locals=False,

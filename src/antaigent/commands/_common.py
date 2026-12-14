@@ -9,7 +9,7 @@ from rich.markup import escape
 
 from ..config import Settings
 from ..index.store import Store
-from ..llm.ollama import Ollama, OllamaError, has_model
+from ..llm.backend import Backend, ModelError, open_backend
 from ..projects import Registry, index_path
 
 console = Console()
@@ -30,19 +30,30 @@ def fail(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
+_LEVELS = {"ok": "[green]OK[/]  ", "warn": "[yellow]WARN[/]", "fail": "[red]FAIL[/]", "info": "[dim]--  [/]"}
+
+
+def report(level: str, message: str) -> None:
+    """One `doctor`-style line: level is "ok", "warn", "fail" or "info"."""
+    text = f"[dim]{escape(message)}[/]" if level == "info" else escape(message)
+    console.print(f"{_LEVELS[level]} {text}", highlight=False)
+
+
 def short(path: str, width: int = 60) -> str:
     return path if len(path) <= width else "..." + path[-(width - 3):]
 
 
-def require_models(client: Ollama, *names: str) -> None:
+def connect(settings: Settings, *models: str) -> Backend:
+    """A client for the configured model backend, after checking it has `models`."""
     try:
-        available = client.models()
-    except OllamaError as exc:
+        client = open_backend(settings)
+        missing = client.missing(models)
+    except ModelError as exc:
         fail(str(exc))
-    missing = [n for n in dict.fromkeys(names) if not has_model(available, n)]
     if missing:
-        pulls = "\n".join(f"  ollama pull {m}" for m in missing)
-        fail(f"Ollama doesn't have {', '.join(missing)} yet. Download with:\n{pulls}")
+        commands = "\n".join(f"  {c}" for c in client.download_commands(missing))
+        fail(f"{client.name} doesn't have {', '.join(missing)} yet. Download with:\n{commands}")
+    return client
 
 
 def open_project(settings: Settings, path: Optional[Path], check_model: bool = True) -> tuple[Path, Store]:

@@ -28,7 +28,7 @@ from ..config import Settings
 from ..index.indexer import LearnReport
 from ..index.store import Store
 from ..index.summarize import SummaryReport
-from ..llm.ollama import has_model
+from ..llm.backend import BACKEND_NAMES
 from ..projects import Registry, index_path
 from . import style
 from .panels import (
@@ -44,7 +44,7 @@ from .style import GLYPH_ADD, GLYPH_DOCUMENT, GLYPH_FOLDER, GLYPH_REFRESH, GLYPH
 from .widgets import current_theme, glyph_icon
 from .workers import Task, learn_job, status_job, summarize_job, watch_job
 
-OLLAMA_CHECK_MS = 30_000
+MODEL_CHECK_MS = 30_000
 
 
 class MainWindow(QMainWindow):
@@ -131,19 +131,19 @@ class MainWindow(QMainWindow):
         self.job_label.setMaximumWidth(380)
         self.cancel = QPushButton("Cancel")
         self.cancel.clicked.connect(self.cancel_job)
-        self.ollama_label = QLabel("Checking Ollama...")
+        self.model_label = QLabel(f"Checking {BACKEND_NAMES[settings.backend]}...")
         bar = self.statusBar()
         bar.addWidget(self.stats_label, 1)
-        for widget in (self.job_label, self.progress, self.cancel, self.ollama_label):
+        for widget in (self.job_label, self.progress, self.cancel, self.model_label):
             bar.addPermanentWidget(widget)
         self._show_job(False)
 
         self._restore_layout()
         self.refresh_projects(select=project or self.registry.resolve(None))
-        self._ollama_timer = QTimer(self, interval=OLLAMA_CHECK_MS)
-        self._ollama_timer.timeout.connect(self.check_ollama)
-        self._ollama_timer.start()
-        QTimer.singleShot(0, self.check_ollama)
+        self._model_timer = QTimer(self, interval=MODEL_CHECK_MS)
+        self._model_timer.timeout.connect(self.check_models)
+        self._model_timer.start()
+        QTimer.singleShot(0, self.check_models)
 
     # --- Projects ----------------------------------------------------------------
 
@@ -381,35 +381,35 @@ class MainWindow(QMainWindow):
         else:
             self.start_learn(self.root, quiet=True)
 
-    # --- Ollama status -------------------------------------------------------------
+    # --- Model backend status ------------------------------------------------------
 
-    def check_ollama(self) -> None:
+    def check_models(self) -> None:
         if self._status_task is not None:
             return
+        name = BACKEND_NAMES[self.settings.backend]
         task = Task(status_job(self.settings), self)
-        task.succeeded.connect(self._show_ollama)
+        task.succeeded.connect(self._show_models)
         task.failed.connect(
-            lambda msg: self.ollama_label.setText(f"<span style='color:#d1242f'>Ollama: {html.escape(msg)}</span>")
+            lambda msg: self.model_label.setText(f"<span style='color:#d1242f'>{name}: {html.escape(msg)}</span>")
         )
         task.finished.connect(lambda: setattr(self, "_status_task", None))
         self._status_task = task
         task.start()
 
-    def _show_ollama(self, info: dict) -> None:
-        missing = [m for m in (self.settings.chat_model, self.settings.embed_model) if not has_model(info["models"], m)]
-        if missing:
-            self.ollama_label.setText(f"<span style='color:#d1242f'>Missing models: {html.escape(', '.join(missing))}</span>")
-            self.ollama_label.setToolTip("Download with: " + "; ".join(f"ollama pull {m}" for m in missing))
+    def _show_models(self, info: dict) -> None:
+        if info["missing"]:
+            self.model_label.setText(
+                f"<span style='color:#d1242f'>Missing models: {html.escape(', '.join(info['missing']))}</span>"
+            )
+            self.model_label.setToolTip("Download with: " + "; ".join(info["download"]))
             return
-        chat = next((m for m in info["running"] if m.get("name") == self.settings.chat_model), None)
+        chat = next((m for m in info["loaded"] if m.name == self.settings.chat_model), None)
         if chat:
-            size = chat.get("size") or 0
-            gpu = 100 * (chat.get("size_vram") or 0) / size if size else 0
-            state = f"{self.settings.chat_model} loaded, {gpu:.0f}% GPU"
+            state = f"{self.settings.chat_model} loaded, {chat.where}"
         else:
             state = f"{self.settings.chat_model} ready (loads on first question)"
-        self.ollama_label.setText(f"Ollama {info['version']} | {state}")
-        self.ollama_label.setToolTip("")
+        self.model_label.setText(html.escape(f"{info['version']} | {state}"))
+        self.model_label.setToolTip("")
 
     # --- Misc ----------------------------------------------------------------------
 

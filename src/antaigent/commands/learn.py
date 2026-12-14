@@ -18,10 +18,10 @@ from ..config import Settings
 from ..index.indexer import LearnReport
 from ..index.indexer import learn as learn_folder
 from ..index.store import Store
+from ..llm.backend import ModelError
 from ..llm.embed import Embedder
-from ..llm.ollama import Ollama, OllamaError
 from ..projects import Registry, index_path
-from ._common import console, fail, require_models, short
+from ._common import connect, console, fail, short
 
 
 def learn(
@@ -30,9 +30,8 @@ def learn(
 ) -> None:
     """Index a folder. Re-run any time: only new or changed files are processed."""
     settings = Settings.from_env()
-    client = Ollama(settings.ollama_url)
-    require_models(client, settings.embed_model)
-    embedder = Embedder(client, settings.embed_model, settings.keep_alive, settings.embed_batch)
+    client = connect(settings, settings.embed_model)
+    embedder = Embedder(client, settings.embed_model, settings.embed_batch)
     db = index_path(settings.home, path)
     console.print(f"Learning [bold]{escape(str(path))}[/]", highlight=False)
     console.print(f"[dim]Index: {escape(str(db))}[/]", highlight=False)
@@ -66,7 +65,7 @@ def learn(
             except KeyboardInterrupt:
                 progress.stop()
                 fail("Interrupted. Files finished so far are saved; run learn again to continue where it stopped.")
-            except OllamaError as exc:
+            except ModelError as exc:
                 progress.stop()
                 fail(str(exc))
         stats = store.stats()

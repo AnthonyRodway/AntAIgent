@@ -12,11 +12,11 @@ def test_models_can_be_loaded_without_generating_anything():
         seen.append((request.url.path, json.loads(request.content)))
         return httpx.Response(200, json={"embeddings": []} if request.url.path == "/api/embed" else {"done": True})
 
-    with Ollama("http://127.0.0.1:11434") as client:
+    with Ollama("http://127.0.0.1:11434", keep_alive="30m", num_ctx=16384) as client:
         client._http.close()
         client._http = httpx.Client(base_url=client.base_url, transport=httpx.MockTransport(handler))
-        client.load("gpt-oss:20b", keep_alive="30m", num_ctx=16384)
-        assert client.embed("nomic-embed-text", [], "30m") == []
+        client.load("gpt-oss:20b")
+        assert client.embed("nomic-embed-text", []) == []
     # The same num_ctx as real requests, or Ollama would load the model a second time for them.
     assert seen[0] == ("/api/chat", {"model": "gpt-oss:20b", "messages": [], "keep_alive": "30m", "options": {"num_ctx": 16384}})
     assert seen[1][0] == "/api/embed" and seen[1][1]["input"] == []
