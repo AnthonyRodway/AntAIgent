@@ -47,12 +47,15 @@ def build_messages(
     notes: Sequence[tuple[str, str]] = (),
     history: Sequence[tuple[str, str]] = (),
     itself: bool = False,
+    system: str = SYSTEM_PROMPT,
+    label: str = "Question",
 ) -> tuple[list[dict[str, str]], list[Hit]]:
     """Pack the notes, then the best excerpts that fit in the context budget.
 
     `notes` are (title, text) sections such as the project overview; `history` is
     earlier (question, answer) pairs from the same conversation; `itself` says that some
-    excerpts are from AntAIgent's own files.
+    excerpts are from AntAIgent's own files. `system` and `label` are the instructions and
+    what the question is called, for prompts other than answering one (see write.draft).
     Returns the messages and the hits that were used."""
     sections = [f"Project: {project}"]
     total = 0
@@ -72,9 +75,9 @@ def build_messages(
         total += len(block)
     if blocks:
         sections.append("Excerpts, most relevant first:\n\n" + "\n\n".join(blocks))
-    sections.append(f"Question: {question}")
+    sections.append(f"{label}: {question}")
 
-    messages = [{"role": "system", "content": f"{SYSTEM_PROMPT}\n{ITSELF_PROMPT}" if itself else SYSTEM_PROMPT}]
+    messages = [{"role": "system", "content": f"{system}\n{ITSELF_PROMPT}" if itself else system}]
     for earlier_question, earlier_answer in history:
         answer = earlier_answer if len(earlier_answer) <= MAX_HISTORY_ANSWER else earlier_answer[:MAX_HISTORY_ANSWER] + "..."
         messages.append({"role": "user", "content": earlier_question})

@@ -1,16 +1,19 @@
 """Helpers shared by the commands: console output, errors, and finding the project's index."""
 
 from pathlib import Path
-from typing import Annotated, NoReturn, Optional
+from typing import Annotated, Any, NoReturn, Optional
 
 import typer
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
+from rich.text import Text
 
 from ..config import NO_EMBEDDINGS, Settings
 from ..index.store import Store
 from ..llm.backend import Backend, ModelError, open_backend
 from ..projects import Registry, index_path
+from ..query.retrieval import Hit
 
 console = Console()
 err_console = Console(stderr=True)
@@ -75,6 +78,32 @@ def open_project(settings: Settings, path: Optional[Path], check_model: bool = T
             f"Re-run learn, or set ANTAI_EMBED_MODEL={index_model}."
         )
     return root, store
+
+
+def print_sources(hits: list[Hit]) -> None:
+    """The excerpts given to the model, numbered."""
+    table = Table(box=None, show_header=False, padding=(0, 1), title="Sources", title_justify="left", title_style="bold")
+    table.add_column(justify="right")
+    table.add_column(overflow="fold", ratio=3)
+    table.add_column(overflow="fold", ratio=2)
+    for n, hit in enumerate(hits, 1):
+        c = hit.chunk
+        table.add_row(Text(f"{n}.", style="dim"), Text(c.location), Text(", ".join(c.symbols[:3]), style="dim"))
+    console.print()
+    console.print(table)
+
+
+def print_speed(stats: dict[str, Any]) -> None:
+    """Token counts and generation speed from a reply's final stats."""
+    if not stats:
+        return
+    generated = stats.get("eval_count", 0)
+    seconds = stats.get("eval_duration", 0) / 1e9
+    rate = f" at {generated / seconds:.0f} tok/s" if seconds else ""
+    total = stats.get("total_duration", 0) / 1e9
+    console.print(
+        f"[dim]{stats.get('prompt_eval_count', 0):,} prompt tokens, {generated:,} generated{rate}, {total:.1f}s total[/]"
+    )
 
 
 def _model(embed_model: str) -> str:

@@ -8,16 +8,13 @@ import typer
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.markup import escape
-from rich.table import Table
-from rich.text import Text
 
 from ..config import Settings
 from ..llm.backend import Backend, ModelError
 from ..llm.embed import make_embedder
 from ..query.context import gather
-from ..query.retrieval import Hit
 from ..self_knowledge import own_index
-from ._common import ProjectOption, connect, console, fail, open_project
+from ._common import ProjectOption, connect, console, fail, open_project, print_sources, print_speed
 
 
 def ask(
@@ -76,8 +73,8 @@ def ask(
     except ModelError as exc:
         fail(str(exc))
     if sources:
-        _print_sources(context.hits)
-    _print_speed(stats)
+        print_sources(context.hits)
+    print_speed(stats)
 
 
 def _stream_answer(
@@ -118,27 +115,3 @@ def _stream_answer(
     else:
         console.print("[yellow]The model returned an empty answer.[/]")
     return stats
-
-
-def _print_sources(hits: list[Hit]) -> None:
-    table = Table(box=None, show_header=False, padding=(0, 1), title="Sources", title_justify="left", title_style="bold")
-    table.add_column(justify="right")
-    table.add_column(overflow="fold", ratio=3)
-    table.add_column(overflow="fold", ratio=2)
-    for n, hit in enumerate(hits, 1):
-        c = hit.chunk
-        table.add_row(Text(f"{n}.", style="dim"), Text(c.location), Text(", ".join(c.symbols[:3]), style="dim"))
-    console.print()
-    console.print(table)
-
-
-def _print_speed(stats: dict[str, Any]) -> None:
-    if not stats:
-        return
-    generated = stats.get("eval_count", 0)
-    seconds = stats.get("eval_duration", 0) / 1e9
-    rate = f" at {generated / seconds:.0f} tok/s" if seconds else ""
-    total = stats.get("total_duration", 0) / 1e9
-    console.print(
-        f"[dim]{stats.get('prompt_eval_count', 0):,} prompt tokens, {generated:,} generated{rate}, {total:.1f}s total[/]"
-    )

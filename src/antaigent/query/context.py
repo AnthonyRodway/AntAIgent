@@ -22,7 +22,7 @@ from ..ingest.chunking import CODE_LANGUAGES, DOC_EXTENSIONS, NOTEBOOK_EXTENSION
 from ..ingest.pdf import PDF_EXTENSIONS
 from ..ingest.profiling import PROFILE_EXTENSIONS
 from ..self_knowledge import PREFIX, search_terms
-from .answer import build_messages
+from .answer import SYSTEM_PROMPT, build_messages
 from .keywords import CompleteFn, suggest_terms
 from .retrieval import Hit, QueryEmbedder, search
 
@@ -59,6 +59,18 @@ class Context:
     summaries: list[str] = field(default_factory=list)  # paths whose summaries were included
     terms: str = ""  # search terms the chat model suggested (indexes without embeddings)
     own_excerpts: int = 0  # how many of the hits are from AntAIgent's own files
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """How gather builds the prompt. The default answers a question; see write.draft for another."""
+
+    system: str = SYSTEM_PROMPT  # the instructions
+    label: str = "Question"  # what the question is called in the prompt
+    file_chunks: int = 0  # chunks of each file the question names to include, in order
+    files: tuple[str, ...] = ()  # other files to include in the same way
+    notes: tuple[tuple[str, str], ...] = ()  # (title, text) sections to put first
+    skip: tuple[str, ...] = ()  # files whose excerpts to leave out, as the notes show them
 
 
 def _looks_like_code(token: str, marker: str | None) -> bool:
@@ -195,23 +207,27 @@ def gather(
     history: Sequence[tuple[str, str]] = (),
     complete: CompleteFn | None = None,
     own: Store | None = None,
+    prompt: Prompt = Prompt(),
 ) -> Context:
     """`complete` runs the chat model. In an index without embeddings it is asked for
     search terms first, since keyword search alone misses answers worded differently.
 
     `own` is the index of AntAIgent's own files, for a question about AntAIgent (see
     self_knowledge.own_index). Its best excerpts take turns with the project's, named
-    `AntAIgent/<path>` so they can't be mistaken for the project's files."""
+    `AntAIgent/<path>` so they can't be mistaken for the project's files.
+
+    `prompt` shapes prompts other than answering a question, such as writing a file."""
+    file_chunks = prompt.file_chunks
     query = search_text(question, history)
     ids, _ = store.vectors()
     vector = embedder.embed_query(query) if len(ids) and embedder is not None else None
     terms = suggest_terms(complete, query) if complete is not None and not len(ids) else ""
     searched = f"{query}\n{terms}" if terms else query
-    hits = search(store, embedder, searched, k, vector=vector)
+    hits = [h for h in search(store, embedder, searched, k, vector=vector) if h.chunk.path not in prompt.skip]
     own_hits = _own_hits(own, embedder, searched, k, vector) if own is not None else []
 
     symbols = recognise_symbols(store, query)
-    files = recognise_files(store, query)
+    files = [f for f in dict.fromkeys([*recognise_files(store, query), *prompt.files]) if f not in prompt.skip]
     graph_lines: list[str] = []
     definition_chunks: list[StoredChunk] = []
     for name in symbols:
@@ -221,16 +237,21 @@ def gather(
             chunk = store.chunk_at(d.path, d.start_line)
             if chunk is not None:
                 definition_chunks.append(chunk)
+    named_chunks: list[StoredChunk] = []
     for path in files:
         graph_lines += file_facts(store, path)
+        if file_chunks:
+            named_chunks += store.chunks_for_file(path)[:file_chunks]
 
-    # Definitions of the symbols asked about go right after the best match.
-    seen = {h.chunk.id for h in hits}
-    extra = [Hit(c, 0.0, None, None) for c in definition_chunks if c.id not in seen and not seen.add(c.id)]
-    if extra:
-        hits = hits[:1] + extra + hits[1:]
+    # Definitions of the symbols asked about go right after the best match, and so do the
+    # files named, moved up if search found them further down.
+    named_ids = {c.id for c in named_chunks}
+    first, rest = hits[:1], [h for h in hits[1:] if h.chunk.id not in named_ids]
+    seen = {h.chunk.id for h in first + rest}
+    extra = [Hit(c, 0.0, None, None) for c in definition_chunks + named_chunks if c.id not in seen and not seen.add(c.id)]
+    hits = first + extra + rest
 
-    notes: list[tuple[str, str]] = []
+    notes: list[tuple[str, str]] = list(prompt.notes)
     overview = store.get_summary("project", "")
     if overview is not None:
         notes.append(("Project overview", _truncate(overview.text, OVERVIEW_CHARS)))
@@ -261,7 +282,8 @@ def gather(
     if own_hits:
         hits = [h for pair in itertools.zip_longest(own_hits, hits) for h in pair if h is not None]
     messages, used = build_messages(
-        question, hits, project, context_chars, notes=notes, history=history, itself=bool(own_hits)
+        question, hits, project, context_chars, notes=notes, history=history, itself=bool(own_hits),
+        system=prompt.system, label=prompt.label,
     )
     own_ids = {id(h) for h in own_hits}
     return Context(messages, used, symbols, files, used_summaries, terms, sum(id(h) in own_ids for h in used))
