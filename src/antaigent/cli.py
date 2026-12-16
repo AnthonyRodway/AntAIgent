@@ -19,9 +19,13 @@ from .commands.status import status
 from .commands.summarize import summarize
 from .commands.symbol import symbol
 from .commands.watch import watch
+from .commands.write import write
 
 app = typer.Typer(
-    help="AntAIgent: learn a folder of code or data, then ask questions about it. Runs entirely on this machine via llama.cpp or Ollama.",
+    help=(
+        "AntAIgent: learn a folder of code or data, then ask questions about it or have it write new files "
+        "from it. Runs entirely on this machine via llama.cpp or Ollama."
+    ),
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_show_locals=False,
@@ -44,6 +48,6 @@ def main(
 
 
 for command in (
-    learn, ask, search, symbol, deps, summarize, overview, watch, gui, status, projects, doctor, setup
+    learn, ask, write, search, symbol, deps, summarize, overview, watch, gui, status, projects, doctor, setup
 ):
     app.command()(command)

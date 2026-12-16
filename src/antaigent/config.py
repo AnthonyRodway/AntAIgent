@@ -39,6 +39,9 @@ class Settings:
     # Reasoning effort for models that support levels (gpt-oss: low | medium | high).
     # "true"/"false" toggle thinking on other models; "" leaves it to the model's default.
     think: str = "high"
+    # Reasoning effort for writing files. At high effort gpt-oss can reason through the whole
+    # context window before it starts the file, so writing has its own, lower default.
+    write_think: str = "medium"
     num_ctx: int = 16384
     keep_alive: str = "30m"
     home: Path = Path.home() / ".antai"

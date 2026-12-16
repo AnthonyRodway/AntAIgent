@@ -7,7 +7,7 @@ from antaigent.projects import Registry, index_path
 
 runner = CliRunner()
 
-COMMANDS = ("learn", "ask", "search", "symbol", "deps", "summarize", "overview", "watch", "gui",
+COMMANDS = ("learn", "ask", "write", "search", "symbol", "deps", "summarize", "overview", "watch", "gui",
             "status", "projects", "doctor", "setup")
 
 
