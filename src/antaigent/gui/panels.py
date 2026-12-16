@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import posixpath
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -45,7 +50,9 @@ from ..ingest.chunking import page_number
 from ..ingest.pdf import PDF_EXTENSIONS
 from ..query.context import CODE_KINDS
 from ..query.retrieval import Hit
-from .render import esc, file_link, link, markdown_html, muted, symbol_link
+from ..write.draft import Draft, copied_name, partial_file, save
+from ..write.formats import WriteError, file_format
+from .render import code_block, esc, file_link, link, markdown_html, muted, parse_link, symbol_link
 from .style import GLYPH_ADD, GLYPH_SEARCH, GLYPH_SEND, GLYPH_STOP
 from .widgets import Browser, CodeView
 from .workers import Task, ask_job, search_job, warm_up
@@ -60,7 +67,9 @@ EXAMPLE_QUESTIONS = (
     "What does this project do, and how is it organized?",
     "Where does execution start, and what happens first?",
     "Which parts would I change to add a new feature?",
+    "Make a notebook that shows how to use this project's main functions",
 )
+PREVIEW_LINES = 25  # of a new file, until "Show all" is clicked
 
 
 def _vbox(widget: QWidget, margins: int = 0) -> QVBoxLayout:
@@ -109,7 +118,10 @@ class Turn(SavedTurn):
     done: bool = False
     html: str = ""
     terms: str = ""  # search terms the chat model suggested; not saved with the chat
-    learning: str = ""  # progress learning AntAIgent's own files, shown while that runs
+    status: str = ""  # what is happening, shown until there's something better to show
+    making: str = ""  # the name of the file being made, if this turn makes one
+    reply: str = ""  # the model's reply holding the file, as it streams in
+    expanded: bool = False  # whether all of the file is shown
 
     @classmethod
     def restore(cls, saved: SavedTurn) -> Turn:
@@ -126,12 +138,13 @@ class AskPanel(QWidget):
         self._dirty = False
         self._warming: threading.Thread | None = None
         self._warmed_at = float("-inf")
+        self._save_folder: Path | None = None  # where a file was last saved
 
         self.view = Browser()
         self.view.link.connect(self._on_link)
         self.input = QPlainTextEdit()
         self.input.setObjectName("askInput")
-        self.input.setPlaceholderText("Ask about the project...   (Ctrl+Enter to send)")
+        self.input.setPlaceholderText("Ask about the project, or ask for a file: a script, a notebook, an Excel input...   (Ctrl+Enter to send)")
         self.input.setFixedHeight(self.input.fontMetrics().lineSpacing() * 8 + 14)
         self.input.textChanged.connect(self._warm_up)
         self.send = QPushButton(main.icon(GLYPH_SEND, color="#ffffff"), "Ask")
@@ -144,7 +157,10 @@ class AskPanel(QWidget):
         self.think = QComboBox()
         self.think.addItems(["low", "medium", "high"])
         self.think.setCurrentText("medium")
-        self.think.setToolTip("Reasoning effort. Higher is slower but better for hard questions.")
+        self.think.setToolTip(
+            "Reasoning effort. Higher is slower but better for hard questions. Files are written at "
+            "ANTAI_WRITE_THINK (medium) at most, so the model has room left for the file."
+        )
         self.reasoning = QComboBox()
         self.reasoning.addItem("show", True)
         self.reasoning.addItem("hide", False)
@@ -225,7 +241,7 @@ class AskPanel(QWidget):
         try:
             if self.conversation_id is None:
                 self.conversation_id = chats.create(make_title(turn.question))
-            chats.add_turn(self.conversation_id, turn)
+            turn.id = chats.add_turn(self.conversation_id, turn)
         except sqlite3.Error as exc:
             self.main.statusBar().showMessage(f"Couldn't save this chat: {exc}", 8000)
             return
@@ -250,18 +266,22 @@ class AskPanel(QWidget):
         question = (question or self.input.toPlainText()).strip()
         if not question or self.task is not None or self.main.root is None:
             return
-        history = [(t.question, t.answer) for t in self.turns if t.done and t.answer and not t.error][-3:]
+        history = [(t.question, _said(t)) for t in self.turns if t.done and _said(t)][-3:]
+        current = next((t.file for t in reversed(self.turns) if t.file is not None), None)
         self.turns.append(Turn(question))
         self._warmed_at = time.monotonic()  # asking keeps the models loaded too
         self.input.clear()
-        task = Task(ask_job(self.main.settings, self.main.root, question, history, self.think.currentText()), self)
+        job = ask_job(self.main.settings, self.main.root, question, history, self.think.currentText(), current)
+        task = Task(job, self)
         task.event.connect(self._on_event)
         task.failed.connect(self._on_failed)
         task.finished.connect(self._on_finished)
         self.task = task
         self.set_busy(True)
-        self._dirty = True
         self._timer.start()
+        self.render()
+        bar = self.view.verticalScrollBar()
+        bar.setValue(bar.maximum())  # to the new question, wherever the view was
         task.start()
 
     def _stop(self) -> None:
@@ -276,13 +296,24 @@ class AskPanel(QWidget):
             turn.graph = payload.symbols + payload.files
             turn.summaries = payload.summaries
             turn.terms = payload.terms
+            turn.status = "Thinking..."
         elif kind == "learning":
             done, total = payload
-            turn.learning = f"Learning AntAIgent's own files ({done}/{total})..."
+            turn.status = f"Learning AntAIgent's own files ({done}/{total})..."
+        elif kind == "plan":
+            turn.making, turn.status = payload.name, "Reading the project..."
         elif kind == "thinking":
             turn.thinking += payload
-        elif kind == "content":
+        elif kind in ("content", "brief"):  # a file's description takes the answer's place
             turn.answer += payload
+            turn.status = f"Planning {turn.making}..." if turn.making else turn.status
+        elif kind == "file":
+            turn.reply += payload
+            turn.status = f"Writing {turn.making}... {turn.reply.count(chr(10)):,} lines"
+        elif kind == "retry":
+            turn.reply, turn.status = "", "A check found a problem. Putting it right..."
+        elif kind == "draft":
+            turn.file, turn.reply, turn.status = payload, "", ""
         elif kind == "done":
             turn.stats = payload
         self._dirty = True
@@ -306,8 +337,50 @@ class AskPanel(QWidget):
             from urllib.parse import unquote
 
             self.submit(unquote(url[len("antai:ask?q="):]))
-        else:
+            return
+        kind, params = parse_link(url)
+        if kind not in ("save", "reveal", "expand"):
             self.main.follow_link(url)
+            return
+        # An answer can hold any link the model writes, so these only ever act on files made
+        # in this chat, and saving always asks where.
+        number = params.get("t", "")
+        turn = self.turns[int(number)] if number.isdigit() and int(number) < len(self.turns) else None
+        if turn is None or turn.file is None:
+            return
+        if kind == "save":
+            self._save_file(turn)
+        elif kind == "reveal" and turn.file.saved_to:
+            _reveal(Path(turn.file.saved_to))
+        elif kind == "expand":
+            turn.expanded, turn.html = not turn.expanded, ""
+            self.render()
+
+    def _save_file(self, turn: Turn) -> None:
+        file, main = turn.file, self.main
+        if file is None or main.root is None:
+            return
+        suffix = Path(file.name).suffix
+        start = file.saved_to or str((self._save_folder or main.root) / file.name)
+        chosen, _ = QFileDialog.getSaveFileName(self, "Save file", start, f"{file.format.name} (*{suffix})")
+        if not chosen:
+            return
+        target, confirmed = Path(chosen), True  # the dialog asks before replacing a file
+        if target.suffix.lower() != suffix.lower():
+            target, confirmed = target.with_name(target.name + suffix), False
+        try:
+            save(file, target, overwrite=confirmed)
+        except WriteError as exc:
+            main.show_error("Couldn't save the file", str(exc))
+            return
+        self._save_folder = target.parent
+        turn.file, turn.html = dataclasses.replace(file, saved_to=str(target)), ""
+        if turn.id is not None and main.chats is not None:
+            try:
+                main.chats.update_file(turn.id, turn.file)
+            except sqlite3.Error as exc:
+                main.statusBar().showMessage(f"Couldn't update this chat: {exc}", 8000)
+        self.render()
 
     # Rendering
 
@@ -355,6 +428,8 @@ class AskPanel(QWidget):
             f"<p>{muted(esc(str(self.main.root)), theme)}</p>"
             "<p>Ask anything about this project. Answers cite the files they use; click a citation to open it. "
             "Follow-up questions remember the conversation.</p>"
+            "<p>You can also ask for a file: a script or notebook that uses this project, or an Excel input like one "
+            "it has. A sentence is enough. You see the file here first, and choose whether and where to save it.</p>"
             f"<p>Try:</p><ul>{examples}</ul>"
             f"<p>{muted('Chats are saved; earlier ones are in the Chats tab of the sidebar.', theme)}</p>"
             f"<p>{muted('Tip: run Summarize once so broad questions get better answers.', theme)}</p>"
@@ -386,29 +461,120 @@ class AskPanel(QWidget):
         if turn.answer:
             # Citations of AntAIgent's own files become links too, as File can open them.
             out.append(markdown_html(turn.answer, theme, self.main.paths | set(own)))
-        elif not turn.done and not turn.error:
-            status = "Thinking..." if turn.sources else (turn.learning or "Searching the index...")
-            out.append(f"<p>{muted(status, theme)}</p>")
+        if turn.file is not None:
+            out.append(self._file_html(turn, turn.file, self.main.paths | set(own)))
+        elif turn.reply and file_format(Path(turn.making)).kind != "excel":  # a workbook's JSON says little
+            written = partial_file(turn.reply).split("\n")
+            out.append(code_block("\n".join(written[-PREVIEW_LINES:]), theme, path=Path(turn.making).stem + ".py"
+                                  if turn.making.lower().endswith(".ipynb") else turn.making))
+        if not turn.done and not turn.error and turn.file is None and (turn.making or not turn.answer):
+            out.append(f"<p>{muted(esc(turn.status or 'Searching the index...'), theme)}</p>")
         if turn.error:
             out.append(f'<p style="color: #d1242f;"><b>Error:</b> {esc(turn.error)}</p>')
         if turn.stopped:
-            out.append(f"<p>{muted('Stopped.', theme)}</p>")
+            stopped = "Stopped before the file was finished." if turn.making and turn.file is None else "Stopped."
+            out.append(f"<p>{muted(stopped, theme)}</p>")
         if turn.done and turn.sources:
             sources = ", ".join(
                 link(file_link(path, start, end), f"{path}:{start}-{end}", theme) for path, start, end in turn.sources
             )
             out.append(f"<p style='margin-top: 8px;'>{muted('Sources: ', theme)}{sources}</p>")
         if turn.stats:
-            s = turn.stats
-            generated = s.get("eval_count", 0)
-            seconds = s.get("eval_duration", 0) / 1e9
-            rate = f" at {generated / seconds:.0f} tok/s" if seconds else ""
-            line = (
-                f"{s.get('prompt_eval_count', 0):,} prompt tokens, {generated:,} generated{rate}, "
-                f"{s.get('total_duration', 0) / 1e9:.1f}s"
-            )
-            out.append(f"<p>{muted(line, theme)}</p>")
+            out.append(f"<p>{muted(_speed(turn.stats), theme)}</p>")
         return "".join(out)
+
+
+    def _file_html(self, turn: Turn, file: Draft, paths: set[str]) -> str:
+        """A file made in the chat: its name and Save button, what to check, a preview and notes."""
+        theme = self.main.theme
+        n = next((i for i, t in enumerate(self.turns) if t is turn), 0)
+        amber = "#d29922" if theme.dark else "#9a6700"
+        button = (
+            f'<table cellspacing="0" cellpadding="7" bgcolor="{theme.accent_fill}"><tr><td>'
+            f'<a href="antai:save?t={n}" style="color: #ffffff; text-decoration: none;"><b>&nbsp;'
+            f"{'Save again...' if file.saved_to else 'Save...'}&nbsp;</b></a></td></tr></table>"
+        )
+        out = [
+            f'<table width="100%" cellspacing="0" cellpadding="10" bgcolor="{theme.code_bg}" '
+            f'style="margin-top: 8px;"><tr><td><b>{esc(file.name)}</b><br>'
+            f"{muted(esc(f'{file.format.name}, {file.description}'), theme)}</td>"
+            f'<td width="130" align="right" valign="middle">{button}</td></tr></table>'
+        ]
+        if file.saved_to:
+            out.append(
+                f"<p>Saved to {esc(file.saved_to)}&nbsp; {link(f'antai:reveal?t={n}', 'Show in folder', theme)}</p>"
+            )
+        out += [f'<div style="color: {amber};">{markdown_html("**Check:** " + p, theme)}</div>' for p in file.problems]
+        if file.format.kind == "excel":
+            out += [_sheet_html(sheet, theme) for sheet in file.preview]
+        else:
+            lines = file.source.split("\n")
+            shown = lines if turn.expanded else lines[:PREVIEW_LINES]
+            notebook = file.format.kind == "notebook"
+            out.append(code_block("\n".join(shown), theme, "python" if notebook else "", "" if notebook else file.name))
+            if len(lines) > PREVIEW_LINES:
+                label = "Show less" if turn.expanded else f"Show all {len(lines):,} lines"
+                out.append(f"<p>{link(f'antai:expand?t={n}', label, theme)}</p>")
+        notes = "\n".join(filter(None, [file.notes, *(f"- {remark}" for remark in file.remarks)]))
+        if notes:
+            out.append(markdown_html(notes, theme, paths))
+        out.append(f"<p>{muted('A model wrote this file: read it through before you run or rely on it.', theme)}</p>")
+        if not file.saved_to:
+            out.append(button)  # again, as the view ends up here when the file is finished
+        return "".join(out)
+
+
+def _sheet_html(sheet: dict, theme) -> str:
+    """The first rows and columns of one sheet of a new workbook, with what changed marked."""
+    cut = sheet["total_columns"] > len(sheet["header"])
+    size = f"{sheet['total_rows']:,} rows, {sheet['total_columns']} columns"
+    changed = {(r, c) for r, c in sheet["changed"]}
+
+    def line(values: list[str], tag: str, r: int = -1) -> str:
+        cells = []
+        for c, value in enumerate(values):
+            text = esc(value if len(value) <= 28 else value[:27] + "…") or "&nbsp;"
+            mark = (r, c) in changed
+            cells.append(f"<{tag} align='left'{f' bgcolor={chr(34)}{theme.line_highlight}{chr(34)}' if mark else ''}>"
+                         f"{f'<b>{text}</b>' if mark else text}</{tag}>")
+        return "<tr>" + "".join(cells) + (f"<{tag}>…</{tag}>" if cut else "") + "</tr>"
+
+    body = "".join(line(row, "td", r) for r, row in enumerate(sheet["rows"]))
+    return (
+        f"<p style='margin-bottom: 2px;'><b>{esc(sheet['sheet'])}</b> {muted(size, theme)}</p>"
+        f'<table border="1" cellspacing="0" cellpadding="3" style="border-color: {theme.border};">'
+        f"{line(sheet['header'], 'th')}{body}</table>"
+    )
+
+
+def _said(turn: Turn) -> str:
+    """What a turn answered, for the turns after it: for a file, its description and notes."""
+    if turn.file is not None:
+        made = f"I made the file `{turn.file.name}`" + (f", a copy of {copied_name(turn.file)}" if turn.file.copy else "")
+        return "\n\n".join(filter(None, [turn.answer, made + ".", turn.file.notes]))
+    if turn.making:
+        why = turn.error or "it was stopped"
+        return f"{turn.answer}\n\nThe file `{turn.making}` wasn't made: {why}".strip()
+    return "" if turn.error else turn.answer
+
+
+def _speed(stats: dict) -> str:
+    generated = stats.get("eval_count", 0)
+    seconds = stats.get("eval_duration", 0) / 1e9
+    rate = f" at {generated / seconds:.0f} tok/s" if seconds else ""
+    return (
+        f"{stats.get('prompt_eval_count', 0):,} prompt tokens, {generated:,} generated{rate}, "
+        f"{stats.get('total_duration', 0) / 1e9:.1f}s"
+    )
+
+
+def _reveal(path: Path) -> None:
+    """Show `path` in Explorer (or the platform's file manager). Never opens the file itself:
+    opening a script can run it."""
+    if sys.platform == "win32":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    else:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
 # --- Search ----------------------------------------------------------------------------

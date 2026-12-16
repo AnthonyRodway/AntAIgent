@@ -2,6 +2,7 @@
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -108,6 +109,115 @@ def test_window_opens_a_project_and_navigates(tmp_path, embedder, qapp, monkeypa
         window.delete_chat(window.ask.conversation_id)
         assert window.sidebar.chat_list.topLevelItemCount() == 0
         assert window.ask.turns == []
+    finally:
+        window.close()
+
+
+def test_asking_for_a_file_makes_one_to_save(tmp_path, embedder, qapp, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from antaigent.gui.window import MainWindow
+
+    from .test_write import FakeModel, fenced
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "util.py").write_text("def helper(x):\n    return x + 1\n")
+    with Store(index_path(home, project)) as store:
+        learn(project, store, embedder)
+    Registry(home).touch(project)
+    plan = {"action": "file", "name": "use_helper.py", "laid_out_like": None, "read": ["pkg/util.py"]}
+    model = FakeModel(
+        fenced("print(helper(1))", notes="Notes:\n- Calls helper (`pkg/util.py:1-2`)."), fenced("print(helper(2))"),
+        "It adds one.", plan=[plan, {**plan, "change": True}, {"action": "answer"}], brief="It prints helper of 1.",
+    )
+    monkeypatch.setattr("antaigent.gui.workers._client", lambda settings, *models: model)
+    monkeypatch.setattr("antaigent.gui.workers.make_embedder", lambda client, settings: embedder)
+
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    errors = []
+    monkeypatch.setattr(window, "show_error", lambda title, message: errors.append(message))
+
+    def ask(message: str) -> str:
+        window.ask.submit(message)
+        deadline = time.time() + 30
+        while window.ask.task is not None and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert window.ask.task is None and not window.ask.turns[-1].error, window.ask.turns[-1].error
+        return window.ask.view.toPlainText()
+
+    def save_as(chosen: Path | str, link: str = "antai:save?t=0") -> str:
+        offered = []
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (offered.append(args[2]), (str(chosen), ""))[1])
+        window.ask._on_link(link)
+        return offered[0] if offered else ""
+
+    try:
+        assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == ["Ask", "Search", "File", "Symbol", "Overview"]
+        window.ask.think.setCurrentText("high")
+        page = ask("a script that calls helper")
+        for text in ("It prints helper of 1.", "use_helper.py", "Python script, 1 line", "Save...", "print(helper(1))", "Calls helper"):
+            assert text in page
+        assert set(model.efforts) == {"medium"}  # files are written at ANTAI_WRITE_THINK at most
+        assert sorted(p.name for p in project.rglob("*")) == ["pkg", "util.py"]  # nothing is saved until asked
+
+        assert save_as("") == str(project / "use_helper.py")  # the dialog was cancelled
+        assert window.ask.turns[0].file.saved_to == ""
+        target = project / "scripts" / "use_helper.py"
+        save_as(target)
+        assert target.read_text() == "print(helper(1))\n" and f"Saved to {target}" in window.ask.view.toPlainText()
+
+        # A follow-up changes that file, and an ordinary question still gets an answer.
+        assert "print(helper(2))" in ask("use 2 instead")
+        assert "Current version of use_helper.py" in model.requests[1][-1]["content"]
+        assert "It adds one." in ask("what does helper do?")
+        assert window.ask.turns[2].file is None and "I made the file `use_helper.py`" in str(model.requests[2])
+
+        # Links in answers come from the model: these do nothing.
+        for link in ("antai:save?t=2", "antai:save?t=99", "antai:save?t=-1", "antai:save", "antai:reveal?t=1"):
+            assert save_as(tmp_path / "x.py", link) == ""
+        # Without the dialog's own check, a file is never replaced.
+        workbook = project / "taken.txt.py"
+        workbook.write_text("mine")
+        save_as(project / "taken.txt")
+        assert workbook.read_text() == "mine" and "already exists" in errors[0]
+
+        # The file is kept with the chat, with where it was saved.
+        window.new_chat()
+        window.sidebar._open_chat(window.sidebar.chat_list.topLevelItem(0))
+        first, second, third = window.ask.turns
+        assert first.file.saved_to == str(target) and first.file.data == b"print(helper(1))\n"
+        assert second.file.source == "print(helper(2))" and third.file is None
+        assert "use_helper.py" in window.ask.view.toPlainText()
+        save_as(tmp_path / "later.py", "antai:save?t=1")
+        assert (tmp_path / "later.py").read_text() == "print(helper(2))\n"
+    finally:
+        window.close()
+
+
+def test_a_new_workbook_is_shown_as_tables(tmp_path, embedder, qapp):
+    from antaigent.gui.panels import Turn
+    from antaigent.gui.window import MainWindow
+    from antaigent.write.draft import Draft
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("x = 1\n")
+    with Store(index_path(home, project)) as store:
+        learn(project, store, embedder)
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    try:
+        sheet = {"sheet": "stands", "header": ["id", "age"], "rows": [["<i>S1</i>", "40"], ["S2", "190"]],
+                 "changed": [[0, 1]], "total_rows": 18, "total_columns": 20}
+        file = Draft(
+            "south.xlsx", "{}", b"", "copy of a.xlsx", "- One assumption.", ["`months` is still 12."],
+            ["Changed nrows from 12 to 4."], [sheet],
+        )
+        page = window.ask._turn_html(Turn("a south input", "Only the south.", file=file, done=True))
+        assert "18 rows, 20 columns" in page and "&lt;i&gt;S1&lt;/i&gt;" in page and "<i>S1</i>" not in page
+        assert "<b>40</b>" in page and "<b>190</b>" not in page  # what changed is marked
+        assert "Check:" in page and "Changed nrows from 12 to 4." in page and "One assumption." in page
     finally:
         window.close()
 

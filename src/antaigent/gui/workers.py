@@ -25,6 +25,8 @@ from ..projects import Registry, index_path
 from ..query.context import gather, search_text
 from ..query.retrieval import search
 from ..self_knowledge import own_index
+from ..write.draft import Draft, prepare, produce
+from ..write.plan import plan_reply
 
 
 class Cancelled(Exception):
@@ -117,7 +119,28 @@ def summarize_job(settings: Settings, root: Path):
     return run
 
 
-def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tuple[str, str]], think: str):
+_EFFORTS = ("low", "medium", "high")
+
+
+def _writing_effort(settings: Settings, think: str) -> str:
+    """The chosen effort, but no higher than ANTAI_WRITE_THINK: see config.py for why."""
+    if think in _EFFORTS and settings.write_think in _EFFORTS:
+        return min(think, settings.write_think, key=_EFFORTS.index)
+    return settings.write_think
+
+
+def ask_job(
+    settings: Settings,
+    root: Path,
+    question: str,
+    history: Sequence[tuple[str, str]],
+    think: str,
+    current: Draft | None = None,
+):
+    """Answer `question`, or make the file it asks for. `current` is the latest file made in
+    the chat, which the question may want changed. Making a file emits "plan", then what
+    write.draft.produce yields; the file isn't saved."""
+
     def run(task: Task):
         with _client(settings, settings.embedding, settings.chat_model) as client:
             embedder = make_embedder(client, settings)
@@ -133,15 +156,30 @@ def ask_job(settings: Settings, root: Path, question: str, history: Sequence[tup
             # when the question it follows was: it's searched together with that question.
             own = own_index(settings, embedder, search_text(question, history), root, learning)
             with nullcontext() if own is None else own, Store(index_path(settings.home, root)) as store:
-                context = gather(
-                    store, embedder, question,
-                    project=root.name, k=settings.top_k, context_chars=settings.context_chars, history=history,
-                    complete=complete, own=own,
-                )
+                plan = plan_reply(client, settings.chat_model, store, question, history, current)
+                if task.stopping:
+                    raise Cancelled
+                if plan is None:
+                    context = gather(
+                        store, embedder, question,
+                        project=root.name, k=settings.top_k, context_chars=settings.context_chars, history=history,
+                        complete=complete, own=own,
+                    )
+                else:
+                    task.event.emit("plan", plan)
+                    work = prepare(
+                        store, embedder, question, plan,
+                        root=root, k=settings.top_k, context_chars=settings.context_chars, history=history,
+                        current=current, complete=complete, own=own,
+                    )
+                    context = work.context
             task.event.emit("context", context)
-            if not context.hits:
+            if not context.hits and (plan is None or work.template is None):
                 raise RuntimeError("The index is empty, so there's nothing to answer from.")
-            stream = client.chat(settings.chat_model, context.messages, think=think)
+            if plan is None:
+                stream = client.chat(settings.chat_model, context.messages, think=think)
+            else:
+                stream = produce(client, settings.chat_model, work, _writing_effort(settings, think))
             try:
                 for kind, payload in stream:
                     if task.stopping:

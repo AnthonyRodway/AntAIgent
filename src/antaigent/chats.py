@@ -7,6 +7,7 @@ your own history.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .projects import index_dir
+from .write.draft import Draft
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -37,6 +39,11 @@ CREATE TABLE IF NOT EXISTS turns (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, id);
+CREATE TABLE IF NOT EXISTS files (
+    turn_id INTEGER PRIMARY KEY,
+    details TEXT NOT NULL,
+    data BLOB NOT NULL
+);
 """
 
 TITLE_CHARS = 60
@@ -65,6 +72,8 @@ class SavedTurn:
     stats: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     stopped: bool = False
+    file: Draft | None = None  # the file made in this turn, if it made one
+    id: int | None = None  # None until it's saved
 
 
 def chats_path(home: Path, root: Path) -> Path:
@@ -114,14 +123,18 @@ class ChatStore:
 
     def delete(self, conversation_id: int) -> None:
         with self.conn:
+            self.conn.execute(
+                "DELETE FROM files WHERE turn_id IN (SELECT id FROM turns WHERE conversation_id = ?)", (conversation_id,)
+            )
             self.conn.execute("DELETE FROM turns WHERE conversation_id = ?", (conversation_id,))
             self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
 
-    def add_turn(self, conversation_id: int, turn: SavedTurn) -> None:
+    def add_turn(self, conversation_id: int, turn: SavedTurn) -> int:
+        """Save a turn, with the file it made. Returns the turn's id."""
         now = time.time()
         stats = {k: v for k, v in turn.stats.items() if k in _STAT_KEYS}
         with self.conn:
-            self.conn.execute(
+            cur = self.conn.execute(
                 "INSERT INTO turns (conversation_id, question, answer, thinking, sources, notes, stats, error, stopped, "
                 "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -132,20 +145,37 @@ class ChatStore:
                 ),
             )
             self.conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+            if turn.file is not None:
+                self._put_file(cur.lastrowid, turn.file)
+        return cur.lastrowid
+
+    def update_file(self, turn_id: int, file: Draft) -> None:
+        with self.conn:
+            self._put_file(turn_id, file)
+
+    def _put_file(self, turn_id: int, file: Draft) -> None:
+        details = {f.name: getattr(file, f.name) for f in dataclasses.fields(file) if f.name != "data"}
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files (turn_id, details, data) VALUES (?, ?, ?)", (turn_id, json.dumps(details), file.data)
+        )
 
     def turns(self, conversation_id: int) -> list[SavedTurn]:
         rows = self.conn.execute(
-            "SELECT question, answer, thinking, sources, notes, stats, error, stopped FROM turns "
-            "WHERE conversation_id = ? ORDER BY id",
+            "SELECT t.question, t.answer, t.thinking, t.sources, t.notes, t.stats, t.error, t.stopped, t.id, "
+            "f.details, f.data FROM turns t LEFT JOIN files f ON f.turn_id = t.id "
+            "WHERE t.conversation_id = ? ORDER BY t.id",
             (conversation_id,),
         )
         out = []
-        for question, answer, thinking, sources, notes_json, stats, error, stopped in rows:
+        known = {f.name for f in dataclasses.fields(Draft)}
+        for question, answer, thinking, sources, notes_json, stats, error, stopped, turn_id, details, data in rows:
             notes = json.loads(notes_json)
             out.append(SavedTurn(
                 question, answer, thinking,
                 [(p, int(s), int(e)) for p, s, e in json.loads(sources)],
                 notes.get("graph", []), notes.get("summaries", []),
                 json.loads(stats), error, bool(stopped),
+                Draft(**{k: v for k, v in json.loads(details).items() if k in known}, data=data) if details else None,
+                turn_id,
             ))
         return out

@@ -1,5 +1,8 @@
+import dataclasses
+
 from antaigent.chats import ChatStore, SavedTurn, chats_path, make_title
 from antaigent.projects import index_path
+from antaigent.write.draft import Draft
 
 
 def test_chats_are_saved_listed_and_deleted(tmp_path):
@@ -29,6 +32,20 @@ def test_chats_are_saved_listed_and_deleted(tmp_path):
         chats.delete(second)
         assert [(c.title, c.turns) for c in chats.conversations()] == [("Learning", 2)]
         assert chats.turns(second) == []
+
+
+def test_a_file_made_in_a_chat_is_kept_with_it(tmp_path):
+    file = Draft("a.xlsx", "{}", b"\x00data", "1 sheet", problems=["p"], preview=[{"sheet": "s", "rows": [["1"]]}], read=["b.py"])
+    with ChatStore(tmp_path / "chats.db") as chats:
+        chat = chats.create("A workbook")
+        plain = chats.add_turn(chat, SavedTurn("Hello", "Hi"))
+        made = chats.add_turn(chat, SavedTurn("Make one", "It has a sheet.", file=file))
+        first, second = chats.turns(chat)
+        assert (first.id, first.file, second.id, second.file) == (plain, None, made, file)
+        chats.update_file(made, dataclasses.replace(file, saved_to="C:/a.xlsx"))
+        assert chats.turns(chat)[1].file.saved_to == "C:/a.xlsx"
+        chats.delete(chat)
+        assert chats.conn.execute("SELECT COUNT(*) FROM files").fetchone() == (0,)
 
 
 def test_chats_live_beside_the_index_not_inside_it(tmp_path):
