@@ -2,7 +2,9 @@
 
 AntAIgent answers questions about a folder of code or data. You point it at a folder, it
 reads and indexes the files once ("learning"), and then you ask questions in plain English.
-Answers cite the files and lines they come from, such as `src/report.py:40-62`.
+Answers cite the files and lines they come from, such as `src/report.py:40-62`. It can also
+write new files from what it learned, such as a script, a notebook, or an Excel input laid
+out like one of the project's files.
 
 Everything runs on your own PC. The AI models run locally, in
 [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com), and the
@@ -24,7 +26,8 @@ index is a SQLite file under `~/.antai`. Your files and questions never leave th
   3. [Choose where the models run](#3-choose-where-the-models-run)
   4. [Finish setup and check it](#4-finish-setup-and-check-it)
   5. [Learn a folder and ask a question](#5-learn-a-folder-and-ask-a-question)
-- [Everyday use](#everyday-use): [questions about AntAIgent itself](#questions-about-antaigent-itself)
+- [Everyday use](#everyday-use): [writing files](#writing-files),
+  [questions about AntAIgent itself](#questions-about-antaigent-itself)
 - [Troubleshooting](#troubleshooting)
 - [The desktop app](#the-desktop-app)
 - [What gets learned](#what-gets-learned): [skipped files](#skipped-files),
@@ -163,6 +166,7 @@ Once the environment is on, `antai` works from any folder, not just the AntAIgen
 |---|---|
 | `antai learn <folder>` | Index a folder. Run it again any time: only changes are processed. |
 | `antai ask "<question>"` | Answer a question about the project, with citations. |
+| `antai write <file> "<what>"` | Write a new file from what was learned: a script, notebook, Excel input and so on ([more](#writing-files)). |
 | `antai gui` | Open the [desktop app](#the-desktop-app). |
 | `antai summarize` | Write file, folder and project summaries, which help with broad questions ([more](#summaries)). |
 | `antai search "<words>"` | Show what the search finds, without asking the model. |
@@ -185,6 +189,78 @@ Useful `ask` options:
 - `--show-thinking` to see the model's reasoning.
 - `-k 20` to give the model more excerpts.
 - `-m <model>` to use a different chat model.
+
+### Writing files
+
+Ask for a file and AntAIgent makes it from what it learned: a script or notebook that uses the
+project's code, or an input spreadsheet like one the project has. In the app, just ask in the
+**Ask** tab, in a sentence:
+
+- *make me a test excel input for project 3*
+- *an input like the project 2 one, but just for the Ontario stands*
+- *can you write a notebook that plots the yield curves*
+
+AntAIgent works out whether you want an answer or a file. For a file, it:
+
+1. Chooses a name, the format, and which of the project's files to follow.
+2. Reads those files, and writes a short description of what the new file will contain. If it
+   has misunderstood you, this is where you'll see it: press **Stop** and say what you meant.
+3. Writes the file and checks it. If a check finds a problem, the model gets one chance to put
+   it right. Whatever still looks wrong is shown as **Check**.
+4. Shows you the file, with a **Save...** button. In a workbook, what the model changed is
+   marked, and new rows are written out in full. Nothing is saved until you click and choose
+   where. **Show in folder** then shows it in Explorer, without opening it.
+
+Follow up to change it: *make it run to 2100 instead*, then *and add a wildfire in 2050*. Each
+change builds on the file as it is now. Files are kept with the chat, so you can save one later.
+
+From the terminal, `antai write` does the same for a file you name, and saves it straight away:
+
+```powershell
+antai write ontario_input.xlsx "like the project 2 input, but just the Ontario stands"
+antai write plot_yields.ipynb "plot the yield curves"
+antai write run_scenario.py "run scenario 10 with the sample growth curves"
+```
+
+It takes the same `-p`, `-k`, `-m` and `--think` options as `ask`. An existing file is only
+replaced if you add `--overwrite`.
+
+| Format | What you get |
+|---|---|
+| `.py`, `.sql`, `.ps1`, `.md`, `.json`, `.yaml`, `.csv` and other text files | The file as the model writes it. Python and JSON are checked for syntax errors, and CSV for the same number of values on every row. |
+| `.ipynb` | A Jupyter notebook. The model writes a Python script with `# %%` cell markers, and AntAIgent turns that into the notebook. Each code cell is checked for syntax errors. |
+| `.xlsx` | An Excel workbook: a copy of one the project has, with changes (see below), or a new one with a bold, frozen header row. What the model writes is stored as values, never formulas. |
+
+Formats that aren't text, such as `.docx`, `.pdf` and `.parquet`, can't be written.
+
+**An Excel file like one you have.** The new workbook starts as an exact copy of yours, so its
+sheets, columns and formatting stay as they were. The model only says what to change: which
+rows to keep ("where `admin_boundary` is Ontario"), which values to set, and which rows to add.
+It never retypes rows that are already there, so they can't be altered by accident. AntAIgent
+then keeps the rest of the workbook in line, and lists what it did:
+
+- Columns that number the rows are numbered from the top again.
+- A table on another sheet with one numbered row for each of the rows loses or gains the same
+  ones.
+- A setting that counts them, such as `nrows`, gets the new number.
+- Rows that the remaining ones are looked up in, such as each stand's yield curve, are kept.
+
+What it can't settle is shown as **Check**: rows left out although they hold what you asked for, a
+new row that leaves gaps or that nothing in the workbook points to, or a count that no longer
+adds up. A value that is simply wrong can't be caught this way, so look at what is marked. Charts and pictures aren't copied. To choose the
+workbook yourself, name it in your message, or use `--like path\to\workbook.xlsx` with
+`antai write`.
+
+**Good to know:**
+
+- **Read the file through before you use it.** The model can still get things wrong, and
+  AntAIgent never runs what it makes. The notes under the file say what was assumed.
+- **It takes about half a minute**, or up to two when a check sends it back. Files are written at medium reasoning effort
+  (`ANTAI_WRITE_THINK`), even if answers use `high`: at high, gpt-oss tends to reason until
+  the context window is full and never starts the file. If it says it *ran out of room*, ask for
+  something smaller, or raise `ANTAI_NUM_CTX`.
+- **New tables should be small.** The model writes every new row itself, so ask for tens of
+  rows, not thousands. For more, ask for a script that makes the file.
 
 ### Questions about AntAIgent itself
 
@@ -281,7 +357,7 @@ window, so you can pin it to the taskbar. It has:
 
 - **Ask**: a chat about the project. Answers stream in as formatted Markdown, follow-up
   questions remember the conversation, and every `path:start-end` citation is a link that
-  opens the file at those lines.
+  opens the file at those lines. It also [makes files](#writing-files) when you ask for one.
 - **Search**: hybrid search results with a preview of each excerpt.
 - **File**: the source with syntax colouring and the cited lines highlighted, next to the
   file's summary, outline, imports and the files that import it.
@@ -425,6 +501,7 @@ new terminal).
 | `ANTAI_SUMMARY_MODEL` | the chat model | Model that writes summaries |
 | `ANTAI_EMBED_MODEL` | `nomic-embed-text` | Model that embeds chunks (changing it rebuilds the index). `none` means keyword search only ([more](#without-an-embedding-model)). |
 | `ANTAI_THINK` | `high` | Reasoning effort: `low`, `medium` or `high`. Higher is slower but better for hard questions. |
+| `ANTAI_WRITE_THINK` | `medium` | Highest reasoning effort for making files, in the app and with `antai write`. At `high`, gpt-oss often reasons through the whole context window before it writes anything ([more](#writing-files)). |
 | `ANTAI_NUM_CTX` | `16384` | Context window for the chat model |
 | `ANTAI_KEEP_ALIVE` | `30m` | How long models stay loaded between questions. The app starts loading them as you type a question, so the first answer doesn't wait for them. |
 | `ANTAI_LLAMA_SERVER` | the newest in `~/.antai/llama.cpp` | llama.cpp only: the `llama-server` program to use |
@@ -449,7 +526,8 @@ new terminal).
    are found per language and resolved to project files where possible.
 4. **Embed** every chunk with `nomic-embed-text`, and store everything in
    `~/.antai/projects/<name>-<hash>/index.db` along with a full-text index. The learned
-   folder itself is never written to.
+   folder itself is never written to: only a [file you ask for](#writing-files) is, and only if
+   you save it there.
 5. **Retrieve** with a hybrid search: vector similarity and BM25 keyword search
    (camelCase and snake_case aware), merged with reciprocal rank fusion. Without an
    embedding model, only the keyword search runs, on the question plus the search terms
@@ -480,6 +558,7 @@ src/antaigent/
   index/      building, updating and storing the index, summaries, watching for changes
   llm/        talking to models through llama.cpp or Ollama
   query/      gathering context for a question and building the prompt
+  write/      making new files: planning, the prompts, the formats, checking and saving
   commands/   one file per antai command
   gui/        the desktop app
 ```
@@ -489,7 +568,7 @@ src/antaigent/
 | `cli.py` | Creates the `antai` app and registers each command from `commands/`. |
 | `config.py` | Holds every setting and its default, and reads `ANTAI_*` environment variable overrides. |
 | `projects.py` | Decides where each project's index is stored under `~/.antai`, and remembers learned folders so commands know which project you mean. |
-| `chats.py` | Saves the app's conversations per project in `chats.db`, beside the index so rebuilds don't erase them. |
+| `chats.py` | Saves the app's conversations per project in `chats.db`, with the files made in them, beside the index so rebuilds don't erase them. |
 | `self_knowledge.py` | Finds AntAIgent's own folder, keeps the index of its README and code (`itself.db`) up to date, and decides when a question is about AntAIgent ([more](#questions-about-antaigent-itself)). |
 | `__main__.py` | Lets you run the tool as `python -m antaigent` as well as `antai`. |
 | `ingest/walker.py` | Finds the files worth indexing in a folder, applying `.gitignore`, `.antaiignore` and the built-in skip lists. |
@@ -511,6 +590,10 @@ src/antaigent/
 | `query/keywords.py` | For indexes without embeddings: asks the chat model which search terms the answer is likely to contain. |
 | `query/context.py` | Gathers everything for one question: the search results, the project overview, relevant summaries, and graph facts about the symbols and files the question names. For a question about AntAIgent, it adds the best excerpts of AntAIgent's own files. Used by both `ask` and the app. |
 | `query/answer.py` | Builds the prompt for the chat model: the instructions, the gathered notes, earlier turns of the conversation, and as many excerpts as fit the context budget. |
+| `write/plan.py` | Decides whether a message wants an answer or a file, and for a file, its name, the workbook to copy and the project files to read. |
+| `write/draft.py` | Makes a file from that plan: gathers the project's material, has the model describe the file and then write it, sends a problem back to the model once, and saves the file without replacing an existing one unless asked. Used by the app and `antai write`. |
+| `write/formats.py` | The kinds of file AntAIgent writes, what the model is told about each, and how its reply becomes the file: text as written, a notebook from a `# %%` script. Also checks each file without running it. |
+| `write/excel.py` | Excel workbooks from the model's JSON: from scratch, or as a copy of an existing workbook with rows kept, changed or added. Shows the model what a workbook holds, keeps row numbers, matching rows and counts in line, and reports what it can't. |
 
 **`commands/`**, one file per command:
 
@@ -518,6 +601,7 @@ src/antaigent/
 |---|---|
 | `learn.py` | `antai learn`: runs the indexer with a progress bar and prints a summary of what changed. |
 | `ask.py` | `antai ask`: gathers context (bringing AntAIgent's own index up to date first, for a question about AntAIgent), streams gpt-oss's answer as rendered Markdown, then lists the sources and generation speed. |
+| `write.py` | `antai write`: makes a file like the app does, for a file name you give, and saves it. Shows the description and progress, then the model's notes, what to check, the sources and the generation speed. |
 | `search.py` | `antai search`: shows what retrieval finds for a query, with each result's rank in the vector and keyword searches, without calling the chat model. |
 | `symbol.py` | `antai symbol`: where a symbol is defined, every place that calls it, and what it calls. |
 | `deps.py` | `antai deps`: a file's imports (and the project files they resolve to) and the files that import it. |
@@ -537,10 +621,10 @@ src/antaigent/
 |---|---|
 | `app.py` | Starts the app (`antai gui` and `antai-gui`) and draws its icon. |
 | `window.py` | The main window: toolbar, sidebar, tabs and status bar; runs learn, summarize and watch in the background and keeps the views up to date. |
-| `panels.py` | The Ask, Search, File, Symbol and Overview tabs, and the sidebar's file tree, symbol finder and saved chats. |
+| `panels.py` | The Ask tab, with the files made in it, the Search, File, Symbol and Overview tabs, and the sidebar's file tree, symbol finder and saved chats. |
 | `widgets.py` | A code view with line numbers, syntax colouring and highlighted lines, and a browser whose links navigate the app. |
 | `render.py` | Turns Markdown answers and code into the HTML Qt can display, and makes citations into links. |
-| `workers.py` | Background jobs (learn, summarize, ask, search, watch, model status), each on its own thread with its own database connection, and the warm-up that loads the models while a question is typed. |
+| `workers.py` | Background jobs (learn, summarize, ask and make files, search, watch, model status), each on its own thread with its own database connection, and the warm-up that loads the models while a question is typed. |
 
 The tests in `tests/` cover file discovery (`test_walker.py`), chunking (`test_chunking.py`),
 data profiling (`test_profiling.py`), PDFs (`test_pdf.py`), the code graph (`test_graph.py`), indexing, incremental
@@ -549,6 +633,7 @@ cancelled part way (`test_learn_pipeline.py`), summaries (`test_summarize.py`), 
 client (`test_ollama.py`), choosing a backend (`test_backends.py`), llama.cpp and its setup, against a fake server, GitHub and Ollama store
 (`test_llamacpp.py`), keyword search without an embedding model (`test_keyword_search.py`),
 answering questions about AntAIgent from its own files (`test_self_knowledge.py`),
+planning and making files (`test_write.py`),
 saved chats (`test_chats.py`), watching (`test_watch.py`), the
 commands (`test_cli.py`) and the app (`test_gui.py`, run without a screen). `conftest.py`
 provides the fake embedder that lets them run without Ollama.
