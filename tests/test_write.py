@@ -14,9 +14,9 @@ from antaigent.index.indexer import learn
 from antaigent.index.store import Store
 from antaigent.projects import Registry, index_path
 from antaigent.write import excel
-from antaigent.write.draft import Draft, parse_reply, partial_file, prepare, produce, save
-from antaigent.write.formats import EXCEL, NOTEBOOK, WriteError, file_format, notebook_cells, render
-from antaigent.write.plan import Plan, plan_reply, plan_target
+from antaigent.write.draft import Draft, open_saved, parse_reply, partial_file, prepare, produce, save
+from antaigent.write.formats import EXCEL, NOTEBOOK, WriteError, file_format, notebook_cells, read_notebook, render
+from antaigent.write.plan import Plan, plan_reply, plan_target, similar_workbooks, typical_workbook
 
 from .conftest import FakeEmbedder
 
@@ -66,6 +66,23 @@ def test_a_notebook_is_made_from_a_percent_format_script():
     assert len(rendered.problems) == 1 and rendered.problems[0].startswith("Cell 4")
     with pytest.raises(WriteError, match="no cells"):
         render(NOTEBOOK, "\n\n")
+
+
+def test_a_script_is_not_taken_for_a_notebook():
+    """A notebook was once replaced by a script that made a workbook, as one long cell."""
+    assert "one long script, not a notebook" in render(NOTEBOOK, "import pandas\n\nprint(1)\n").problems[0]
+
+
+def test_a_notebook_can_be_read_back_as_a_script():
+    script = "# %% [markdown]\n# # Title\n#\n# Some text.\n\n# %%\nx = 1\n\nprint(x)"
+    notebook = json.loads(render(NOTEBOOK, script).data)
+    assert read_notebook(json.dumps(notebook).encode()) == (script, [])
+    notebook["cells"][1]["outputs"] = [{"output_type": "stream", "text": "1"},
+                                       {"output_type": "error", "ename": "KeyError", "evalue": "'age'", "traceback": []}]
+    assert read_notebook(json.dumps(notebook).encode())[1] == ["Cell 2 failed with KeyError: 'age'"]
+    for bad in (b"", b"[]", b"{}", b'{"cells": [1]}', b"\xff\xfe"):
+        with pytest.raises(WriteError, match="isn't a valid notebook"):
+            read_notebook(bad)
 
 
 def test_a_workbook_is_made_from_a_json_description():
@@ -523,15 +540,331 @@ def test_a_follow_up_changes_the_chats_latest_file(store):
     current = Draft("south.xlsx", "{}", b"", "", copy="inputs/model_input.xlsx", read=["model/growth.py"])
     reply = {"action": "file", "name": "south.xlsx", "laid_out_like": None, "read": [], "change": True}
     model = FakeModel(plan=reply)
-    plan = plan_reply(model, "m", store, "make it start in 2030", [("an input for the south", "Made it.")], current)
+    plan = plan_reply(model, "m", store, "make it start in 2030", [("an input for the south", "Made it.")], [current])
     assert plan == Plan("south.xlsx", "inputs/model_input.xlsx", ("model/growth.py",), change=True)
     asked = model.planned[0][-1]["content"]
-    assert "The chat's latest file: south.xlsx, a copy of model_input.xlsx" in asked and "an input for the south" in asked
+    assert "Files made in this chat, the latest first: south.xlsx (a copy of model_input.xlsx)" in asked and "an input for the south" in asked
     assert not plan_reply(FakeModel(plan=reply), "m", store, "make it start in 2030").change  # nothing to change
     # It stays the same file whatever the model calls it, unless another format is asked for.
     other = {**reply, "name": "simulate.ipynb"}
-    assert plan_reply(FakeModel(plan=other), "m", store, "make it start in 2030", [], current).name == "south.xlsx"
-    assert plan_reply(FakeModel(plan=other), "m", store, "now as a notebook", [], current).name == "simulate.ipynb"
+    assert plan_reply(FakeModel(plan=other), "m", store, "make it start in 2030", [], [current]).name == "south.xlsx"
+    assert plan_reply(FakeModel(plan=other), "m", store, "now as a notebook", [], [current]).name == "simulate.ipynb"
+
+
+def test_a_project_file_can_be_changed_from_any_chat(store):
+    def planned(reply: dict, message: str, *checks: object, current: Draft | None = None):
+        model = FakeModel(plan=[{"action": "file", "laid_out_like": None, "read": [], "change": None, **reply}, *checks])
+        return plan_reply(model, "m", store, message, [], [current] if current is not None else []), model
+
+    fix = {"name": "growth.py", "change": "model/growth.py", "read": ["model/growth.py", "inputs/sites.csv"]}
+    same, other = {"same_file": True}, {"same_file": False}
+    plan, model = planned(fix, "growth.py fails with KeyError: 'age'", same)
+    assert plan == Plan("growth.py", "", ("inputs/sites.csv",), True, "model/growth.py")
+    assert "The existing file: model/growth.py" in model.planned[1][-1]["content"]
+    # Saving a change can replace the file, so when it's another file that is wanted, it's not a change.
+    plan, _ = planned(fix, "a smaller version of growth.py", other)
+    assert (plan.change, plan.file) == (False, "")
+    # A new file named like one the project has may be meant as a change to it.
+    assert planned({"name": "growth.py"}, "make growth.py faster", same)[0].file == "model/growth.py"
+    workbook = {"name": "model_input.xlsx", "change": "model_input.xlsx", "laid_out_like": "inputs/model_input.xlsx"}
+    assert planned(workbook, "set the start to 2030 in it", same)[0] == Plan("model_input.xlsx", change=True, file="inputs/model_input.xlsx")
+    # Only a file the project has, by its whole name, and nothing more is asked.
+    for unknown in ("rowth.py", "model/gone.py", "../growth", ""):
+        plan, model = planned({"name": "new.py", "change": unknown}, "fix it")
+        assert not plan.change and len(model.planned) == 1
+
+    # The chat's own file comes first, by the name it was saved with.
+    current = Draft("grow.py", "x", b"x", "", saved_to="C:/elsewhere/growth.py")
+    plan, model = planned(fix, "it fails", current=current)
+    assert plan == Plan("growth.py", "", ("model/growth.py", "inputs/sites.csv"), True) and len(model.planned) == 1
+    assert "Files made in this chat, the latest first: growth.py" in model.planned[0][-1]["content"]
+    renamed = {"name": "growth_fixed.py", "change": "growth.py"}
+    assert planned(renamed, "the script fails", current=current)[0].name == "growth.py"
+    # Its name is enough: models leave "change" empty, or put the file's new text there.
+    for change in (None, "import pandas\nprint(1)\n"):
+        plan, model = planned({"name": "growth.py", "change": change}, "it fails", current=current)
+        assert plan.change and plan.file == "" and len(model.planned) == 1
+    elsewhere = {"name": "growth.py", "change": "inputs/sites.csv"}
+    assert planned(elsewhere, "fix the sites", same, current=current)[0].file == "inputs/sites.csv"
+
+
+# --- Following the project's other files -------------------------------------------------
+
+
+def make_input(path: Path, size: int = 4, stands: list | None = None, events: list | None = None, extra: str = "") -> None:
+    """A workbook like the inputs of a spatial simulation: a map of 1 by `size` cells beside the
+    stands, and another beside the events, that say which of them is in each cell."""
+    from openpyxl import Workbook
+
+    stands = stands or [("Pine", "Forest", "None"), ("Spruce", "Forest", "None"), ("Pine", "Field", "Clay")]
+    events = events or [("Fire", 2100)]
+    book = Workbook()
+    book.active.title = "run_parameters"
+    for row in (["parameter", "value"], ["start", 1990], ["end", 2200]):
+        book.active.append(row)
+    geo = book.create_sheet("geo")
+    for row in (["name", "value"], ["nrows", 1], ["ncols", size], ["scale", 500]):
+        geo.append(row)
+    blank = [None] * (size + 1)
+    for title, header, rows, cells in (
+        ("inventory", ["species", "cover", "soil"], stands, [n % len(stands) for n in range(size)]),
+        ("disturbance", ["type", "year"], events, [0] + [-1] * (size - 1)),
+    ):
+        sheet = book.create_sheet(title)
+        sheet.append([None, *range(size), None, "index", *header])
+        for n, row in enumerate(rows):
+            sheet.append([*([0, *cells] if n == 0 else blank), None, n, *row])
+    if extra:
+        book.create_sheet(extra).append(["a", "b"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    book.save(path)
+
+
+@pytest.fixture
+def runs(tmp_path, embedder):
+    """A project with four inputs of a kind, another workbook, and a notebook for each input. One
+    more input was made in a chat, with a layout of its own."""
+    from openpyxl import Workbook
+
+    root = tmp_path / "project"
+    make_input(root / "runs" / "run1" / "run1_input.xlsx")
+    make_input(root / "runs" / "run2" / "run2_input.xlsx", 10, events=[("Fire", 2100), ("Harvest", 2050)], extra="filters")
+    make_input(root / "runs" / "run3" / "run3_input.xlsx", 6, [("Pine", "Forest", "None"), ("Spruce", "Field", "Clay"), ("Spruce", "Forest", "None")], [("Harvest", 2050)])
+    make_input(root / "runs" / "run4" / "run4_input.xlsx", 5, events=[("Fire", 2030), ("Harvest", 2050)])
+    book = Workbook()
+    book.active.append(["species", "price"])
+    book.active.append(["Pine", 10])
+    book.save(root / "input.xlsx")
+    for n in (1, 2, 3, 4):
+        script = f"# %%\nfrom model import Runner\n\n# %%\nrunner = Runner('run{n}_input.xlsx')\nrunner.run()"
+        (root / "runs" / f"run{n}" / f"run{n}_simulate.ipynb").write_bytes(render(NOTEBOOK, script).data)
+    book = Workbook()
+    book.active.title = "yield_curves"
+    book.active.append(["Age_class", "Increment"])
+    book.active.append([5, 5])
+    (root / "fun").mkdir()
+    book.save(root / "fun" / "fun_input.xlsx")
+    with Store(tmp_path / "index.db") as store:
+        learn(root, store, embedder)
+        yield store
+
+
+MADE = ("fun/fun_input.xlsx",)
+
+
+def test_the_typical_workbook_is_the_plainest_of_the_usual_kind(runs):
+    assert typical_workbook(runs, MADE) == ("runs/run1/run1_input.xlsx", ("run_parameters", "geo", "inventory", "disturbance"))
+    assert len(similar_workbooks(runs, "runs/run1/run1_input.xlsx", MADE)) == 4
+    assert similar_workbooks(runs, "input.xlsx", MADE) == ["input.xlsx"]
+
+
+def test_a_new_input_follows_the_projects_own_and_never_one_made_in_a_chat(runs):
+    """A file with a made-up layout was saved and learned, and then followed by every later one."""
+    yes = {"same_layout": True}
+
+    def copied(chosen: str | None, message: str, made=MADE) -> tuple[str, FakeModel]:
+        model = FakeModel(plan=[{"action": "file", "name": "new_input.xlsx", "laid_out_like": chosen, "read": []}, yes])
+        return plan_reply(model, "m", runs, message, made=made).copy, model
+
+    # It chose the one it made, one that only has a likely name, or none at all.
+    for chosen in ("fun/fun_input.xlsx", "input.xlsx", None):
+        copy, model = copied(chosen, "an input file like the other ones, for a fun case")
+        assert copy == "runs/run1/run1_input.xlsx"
+    assert "with the sheets run_parameters, geo, inventory, disturbance" in model.planned[1][-1]["content"]
+    listed, _, rest = model.planned[0][-1]["content"].partition("Made by the assistant in earlier chats")
+    assert "fun_input.xlsx" not in listed and "- fun/fun_input.xlsx" in rest
+    # A choice that the message singles out stands, and so does a made file that it names.
+    assert copied("runs/run2/run2_input.xlsx", "an input like run 2")[0] == "runs/run2/run2_input.xlsx"
+    assert copied("fun/fun_input.xlsx", "another one like fun_input")[0] == "fun/fun_input.xlsx"
+
+
+def test_a_file_is_made_again_from_the_others_when_its_layout_is_wrong(runs, tmp_path, embedder):
+    """Asked to follow the others, it changed the file it had made, however wrong that was."""
+    wrong = Draft("fun_input.xlsx", "{}", (tmp_path / "project" / "fun" / "fun_input.xlsx").read_bytes(), "")
+    message = "follow the exact same format as the other input files, this is all wrong"
+    reply = {"action": "file", "name": "fun_input.xlsx", "laid_out_like": "input.xlsx", "read": [], "change": None}
+    history = [("make an input for a fun case", "It has the sheet yield_curves.")]
+    for change in (None, "fun_input.xlsx"):
+        model = FakeModel(plan=[{**reply, "change": change}, {"follow_others": True}])
+        plan = plan_reply(model, "m", runs, message, history, [wrong], MADE)
+        assert plan == Plan("fun_input.xlsx", "runs/run1/run1_input.xlsx", redo=True)
+    requests = ["a fire in a park", *(f"no, like the others {n}" for n in range(9))]
+    work = prepared(runs, tmp_path, embedder, message, plan, files=[wrong], history=history, made=MADE, requests=requests)
+    said = str(work.messages("It's new."))
+    assert work.template.name == "run1_input.xlsx" and "make an input for a fun case" in said
+    assert "yield_curves" not in said  # nothing of the wrong one is shown, or what was said about it
+    # What it's for was said at the start, and a format isn't a whole file to copy.
+    assert "- a fire in a park" in said and "no, like the others 8" in said and "others 3" not in said
+    assert "the same sheets and columns, not the same values" in work.brief_messages()[0]["content"]
+
+    # Nothing to change, twice: it's still a file to go on from, but says that nothing is new.
+    draft = dict(make(FakeModel(fenced("{}", "json")), work))["draft"]
+    assert draft.data == (tmp_path / "project" / "runs" / "run1" / "run1_input.xlsx").read_bytes()
+    assert draft.copy == "runs/run1/run1_input.xlsx" and draft.problems == [
+        "This is run1_input.xlsx itself, with nothing changed in it. Say what should be different."
+    ]
+    changing = prepared(runs, tmp_path, embedder, "x", Plan("fun_input.xlsx", change=True), files=[wrong], made=MADE)
+    with pytest.raises(WriteError, match="didn't change anything"):
+        make(FakeModel(fenced('{"sheets": []}', "json")), changing)
+
+    # Also when the model takes the complaint for a question. A question still gets an answer.
+    complaint = "that is not the format, I said look at the other input files"
+    for said, follow, expected in (
+        (complaint, True, Plan("fun_input.xlsx", "runs/run1/run1_input.xlsx", redo=True)), (complaint, False, None),
+        ("what format does it have?", True, None), ("thanks, looks good", True, None),
+    ):
+        model = FakeModel(plan=[{"action": "answer"}, {"follow_others": follow}])
+        assert plan_reply(model, "m", runs, said, history, [wrong], MADE) == expected
+
+    # The same for one from another chat, named here. Not for one of the project's own.
+    named = "make fun_input.xlsx like the other inputs"
+    model = FakeModel(plan=[{**reply, "change": "fun/fun_input.xlsx"}, {"same_file": True}, {"follow_others": True}])
+    assert plan_reply(model, "m", runs, named, made=MADE) == Plan("fun_input.xlsx", "runs/run1/run1_input.xlsx", redo=True)
+    own = {**reply, "name": "run4_input.xlsx", "change": "run4_input.xlsx", "laid_out_like": None}
+    model = FakeModel(plan=[own, {"same_file": True}, {"follow_others": True}])
+    assert plan_reply(model, "m", runs, "run4_input.xlsx needs a fire", made=MADE).file == "runs/run4/run4_input.xlsx"
+
+    # Other changes are still made to the file itself, and one that does follow another is kept.
+    values = FakeModel(plan=[{**reply, "laid_out_like": None}, {"follow_others": False}])
+    assert plan_reply(values, "m", runs, "make it start in 2030", [], [wrong], MADE) == Plan("fun_input.xlsx", change=True)
+    right = Draft("fun_input.xlsx", "{}", b"", "", copy="runs/run1/run1_input.xlsx")
+    model = FakeModel(plan={**reply, "laid_out_like": "runs/run1/run1_input.xlsx"})
+    assert plan_reply(model, "m", runs, "add a fire in 2050", [], [right], MADE).change and len(model.planned) == 1
+
+
+def test_any_file_of_the_chat_can_be_changed(runs):
+    notebook, workbook = Draft("fun.ipynb", "", b"", ""), Draft("fun_input.xlsx", "{}", b"", "", copy="runs/run1/run1_input.xlsx")
+    reply = {"action": "file", "name": "fun_input.xlsx", "laid_out_like": None, "read": [], "change": "fun_input.xlsx"}
+    plan = plan_reply(FakeModel(plan=reply), "m", runs, "the input needs a fire", [], [notebook, workbook], MADE)
+    assert plan == Plan("fun_input.xlsx", "runs/run1/run1_input.xlsx", change=True, back=1)
+    # One of the same name from another chat isn't what is meant, unless the message names it.
+    new = {**reply, "change": None}
+    assert not plan_reply(FakeModel(plan=[new, {"same_layout": True}]), "m", runs, "an input file", made=MADE).change
+
+
+def test_a_notebook_follows_the_one_for_the_workbook_that_was_copied(runs, tmp_path, embedder):
+    copy = Draft("fun_input.xlsx", "{}", (tmp_path / "project" / "runs" / "run3" / "run3_input.xlsx").read_bytes(), "", copy="runs/run3/run3_input.xlsx")
+    reply = {"action": "file", "name": "fun.ipynb", "laid_out_like": None, "read": [], "change": None}
+    plan = plan_reply(FakeModel(plan=reply), "m", runs, "now make the notebook", [], [copy], MADE)
+    assert plan.example == "runs/run3/run3_simulate.ipynb"
+    named = FakeModel(plan={**reply, "laid_out_like": "runs/run2/run2_simulate.ipynb"})
+    assert plan_reply(named, "m", runs, "a notebook like run 2", [], [copy], MADE).example == "runs/run2/run2_simulate.ipynb"
+
+    work = prepared(runs, tmp_path, embedder, "now make the notebook", plan, files=[copy], made=MADE)
+    system, asked = work.messages("")[0]["content"], work.messages("")[-1]["content"]
+    assert "Follow `runs/run3/run3_simulate.ipynb`" in system and "runner = Runner('run3_input.xlsx')" in asked
+    draft = dict(make(FakeModel(fenced("# %%\nrunner = Runner('fun_input.xlsx')")), work))["draft"]
+    assert draft.remarks == ["Made to follow `runs/run3/run3_simulate.ipynb`."]
+    # The workbook it's for is shown as well, as it needn't be learned.
+    assert "Made earlier in this chat: fun_input.xlsx, not saved in the project" in asked and 'Sheet "inventory"' in asked
+
+
+def test_a_workbook_with_a_layout_of_its_own_says_so(runs, tmp_path, embedder):
+    spec = fenced(json.dumps({"sheets": [{"name": "yield_curves", "columns": ["a"], "rows": [[1]]}]}), "json")
+    work = prepared(runs, tmp_path, embedder, "a table", Plan("t.xlsx"), made=MADE)
+    model = FakeModel(spec)
+    draft = dict(make(model, work))["draft"]
+    assert len(model.requests) == 1  # not something for the model to put right
+    assert "a layout of its own" in draft.problems[-1] and "`run_parameters`, `geo`, `inventory`, `disturbance`" in draft.problems[-1]
+
+
+def test_made_up_words_are_pointed_out(runs, tmp_path):
+    from openpyxl import load_workbook
+
+    root = tmp_path / "project"
+    template = excel.Template("run1_input.xlsx", root / "runs" / "run1" / "run1_input.xlsx")
+    like_it = [root / p for p in similar_workbooks(runs, "runs/run1/run1_input.xlsx", MADE)]
+    words = excel.vocabulary(like_it, template)
+    assert set(words.columns[("disturbance", "type")]) == {"Fire", "Harvest"}
+    assert '- "type" of disturbance: "Fire", "Harvest"' in excel.describe_vocabulary(words, template).replace('"Harvest", "Fire"', '"Fire", "Harvest"')
+
+    def made_up(sheet: str, row: dict, request: str = "") -> list[str]:
+        edit = {"name": sheet, "add_rows": [row], "set": [{"column": "B", "value": row["index"]}]}
+        rendered = excel.from_template(template, json.dumps({"sheets": [edit]}), request, words)
+        return [p for p in rendered.problems if "project's workbooks" in p]
+
+    (party,) = made_up("disturbance", {"index": 1, "type": "TreeParty", "year": 2030})
+    assert 'none of the project\'s workbooks use "TreeParty" as type' in party and '"Harvest"' in party
+    assert made_up("disturbance", {"index": 1, "type": "TreeParty", "year": 2030}, "with a tree party and a TreeParty event") == []
+    assert made_up("disturbance", {"index": 1, "type": "harvest", "year": 2030}) == []  # the known spelling is used
+    # A column that only ever holds one word is known as well.
+    for path in like_it:
+        book = load_workbook(path)
+        book["disturbance"]["J1"], book["disturbance"]["J2"] = "stand", "?"
+        book.save(path)
+    words = excel.vocabulary(like_it, template)
+    assert 'use "S1" as stand' in made_up("disturbance", {"index": 1, "type": "Harvest", "year": 2030, "stand": "S1"})[0]
+    assert "stand" not in excel.describe_vocabulary(words, template)
+    # Each word is known, but a forest on clay isn't something any of them has.
+    (apart,) = made_up("inventory", {"index": 3, "species": "Pine", "cover": "Forest", "soil": "Clay"})
+    assert 'cover "Forest" with soil "Clay"' in apart and "species" not in apart
+    assert made_up("inventory", {"index": 3, "species": "Spruce", "cover": "Field", "soil": "Clay"}) == []
+
+
+def test_words_that_need_a_setting_the_template_lacks_are_not_offered(tmp_path):
+    """Types from a database that only some workbooks name: without it, they're unknown."""
+    from openpyxl import load_workbook
+
+    paths = [tmp_path / f"{n}.xlsx" for n in range(5)]
+    for n, path in enumerate(paths):
+        make_input(path, events=[("Fire", 2050), ("Harvest", 2060)] if n < 3 else [("Own type", 2050)])
+        if n >= 3:
+            book = load_workbook(path)
+            book["run_parameters"].append(["database", "own.db"])
+            book.save(path)
+    template = excel.Template("0.xlsx", paths[0])
+    assert set(excel.vocabulary(paths, template).columns[("disturbance", "type")]) == {"Fire", "Harvest"}
+
+
+def test_settings_that_all_have_are_not_lost(tmp_path):
+    paths = [tmp_path / f"{n}.xlsx" for n in range(3)]
+    for path in paths:
+        make_input(path)
+    template = excel.Template("0.xlsx", paths[0])
+    edit = {"name": "run_parameters", "keep": {"parameter": ["end"]}, "set": [{"column": "value", "value": 2100}]}
+    from openpyxl import load_workbook
+
+    rendered = excel.from_template(template, json.dumps({"sheets": [edit]}), "", excel.vocabulary(paths, template))
+    assert rows(load_workbook(io.BytesIO(rendered.data))["run_parameters"]) == [["start", 1990], ["end", 2100]]
+    assert any("Kept start in `run_parameters`" in r for r in rendered.remarks)
+
+
+def test_dashes_and_capitals_get_the_known_spelling(tmp_path):
+    paths = [tmp_path / f"{n}.xlsx" for n in range(3)]
+    for path in paths:
+        make_input(path, events=[("Clear-cut", 2050), ("Fire", 2060)])
+    edit = {"name": "disturbance", "set": [{"where": {"year": 2060}, "column": "type", "value": "clear\u2011cut"}]}
+    from openpyxl import load_workbook
+
+    template = excel.Template("0.xlsx", paths[0])
+    rendered = excel.from_template(template, json.dumps({"sheets": [edit]}), "", excel.vocabulary(paths, template))
+    assert load_workbook(io.BytesIO(rendered.data))["disturbance"]["H3"].value == "Clear-cut" and rendered.problems == []
+
+
+def test_a_map_keeps_its_size_and_the_rows_it_points_to(runs, tmp_path):
+    template = excel.Template("run1_input.xlsx", tmp_path / "project" / "runs" / "run1" / "run1_input.xlsx")
+    listing = excel.describe(template)
+    assert 'This is a map of 1 by 4 cells, and its size is fixed' in listing and "They use: 0, 1, 2." in listing
+    fire = {"name": "disturbance", "add_rows": [{"index": 1, "type": "Fire", "year": 2050}], "set": [{"column": "E", "value": 1}]}
+    rendered, book = changed(template, fire, {"name": "geo", "set": [{"where": {"name": ["nrows"]}, "column": "value", "value": 10}]})
+    assert rows(book["disturbance"]) == [[0, 0, -1, -1, 1, None, 0, "Fire", 2100], [None] * 6 + [1, "Fire", 2050]]
+    assert rendered.problems == [] and rows(book["geo"])[:2] == [["nrows", 1], ["ncols", 4]]
+    assert any("nrows in `geo` stays 1, not 10: the maps on the other sheets are 1 by 4 cells" in r for r in rendered.remarks)
+    # The index isn't numbered again, as the map goes by it, and rows it uses are put back.
+    rendered, book = changed(template, {"name": "inventory", "keep": {"species": ["Spruce"]}})
+    assert [row[6] for row in rows(book["inventory"])] == [0, 1, 2]
+    assert any("Kept 2 more rows of `inventory`, because the map still uses them" in r for r in rendered.remarks)
+    edit = {"name": "inventory", "keep": {"species": ["Spruce"]}, "set": [{"column": c, "value": 1} for c in "BCDE"]}
+    rendered, book = changed(template, edit)
+    assert rows(book["inventory"]) == [[0, 1, 1, 1, 1, None, 1, "Spruce", "Forest", "None"]] and rendered.problems == []
+    unused, _ = changed(template, {"name": "inventory", "add_rows": [{"index": 3, "species": "Pine", "cover": "Forest", "soil": "None"}]})
+    assert any("index 3 has no effect" in p and "Set some cells of that map to it" in p for p in unused.problems)
+    twice = {"name": "inventory", "add_rows": [{"index": 2, "species": "Pine", "cover": "Forest", "soil": "None"}]}
+    assert any("more than one row has index 2" in p for p in changed(template, twice)[0].problems)
+    nested, _ = changed(template, {"name": "inventory", "keep": {"where": {"species": ["Pine", "Spruce"]}}, "set": [{"column": "B", "value": 1}]})
+    assert nested.problems == []
+    with pytest.raises(WriteError, match="a map of 1 by 4 cells, so it can't have more or fewer rows"):
+        changed(template, {"name": "inventory", "add_rows": [{"A": 1, "B": 0, "C": 0, "D": 0, "E": 0}]})
 
 
 # --- Making the file -------------------------------------------------------------------
@@ -594,19 +927,19 @@ def test_changing_a_file_starts_from_its_current_version(store, tmp_path, embedd
     script = Draft("grow.py", "years = 5", b"years = 5\n", "1 line")
     history = [("a script that grows the sites", "It grows them by 5 years.")]
     plan = Plan("grow.py", change=True)
-    work = prepared(store, tmp_path, embedder, "make it 10 years", plan, current=script, history=history)
+    work = prepared(store, tmp_path, embedder, "make it 10 years", plan, files=[script], history=history)
     system, *earlier, last = work.messages("")
     assert "reply with the whole file again" in system["content"] and history[0][1] in str(earlier)
     assert "Current version of grow.py:\n````python\nyears = 5\n````" in last["content"]
     with pytest.raises(WriteError, match="too long to change here"):
-        prepared(store, tmp_path, embedder, "x", plan, current=Draft("grow.py", "x" * 20_000, b"", ""))
+        prepared(store, tmp_path, embedder, "x", plan, files=[Draft("grow.py", "x" * 20_000, b"", "")])
 
     # A workbook is changed where it stands, so nothing done to it earlier can be forgotten.
     source = excel.Template("model_input.xlsx", tmp_path / "project" / "inputs" / "model_input.xlsx")
     south, _ = changed(source, {"name": "stands", "keep": {"Region": ["South"]}})
     current = Draft("south.xlsx", "{}", south.data, "", copy="inputs/model_input.xlsx")
     plan = Plan("south.xlsx", "inputs/model_input.xlsx", change=True)
-    work = prepared(store, tmp_path, embedder, "start in 2030", plan, current=current)
+    work = prepared(store, tmp_path, embedder, "start in 2030", plan, files=[current])
     system, last = work.messages("")
     assert "starts as a copy of `south.xlsx`" in system["content"] and "North" not in last["content"].split("Excerpts")[0]
     assert "### inputs/model_input.xlsx" not in last["content"]  # the listing shows it better than its excerpts
@@ -619,8 +952,88 @@ def test_changing_a_file_starts_from_its_current_version(store, tmp_path, embedd
     assert draft.copy == "inputs/model_input.xlsx"  # still where it came from
 
     # As another kind of file, the workbook is shown to the model instead.
-    work = prepared(store, tmp_path, embedder, "as a csv", Plan("south.csv", change=True), current=current)
+    work = prepared(store, tmp_path, embedder, "as a csv", Plan("south.csv", change=True), files=[current])
     assert work.template is None and 'Sheet "stands": 4 rows' in work.messages("")[-1]["content"]
+
+
+def test_a_change_starts_from_the_file_on_disk(store, tmp_path, embedder):
+    """Not from the version in the chat, or the index: it may have been edited since."""
+    project = tmp_path / "project"
+    target = project / "model" / "growth.py"
+    made = Draft("grow.py", "old = 1", b"old = 1\n", "1 line", read=["inputs/sites.csv"], saved_to=str(target))
+    target.write_bytes(b"\xef\xbb\xbfimport pandas\r\nedited = 'by hand'\r\n")
+
+    for plan, current in (
+        (Plan("growth.py", change=True), made), (Plan("growth.py", change=True, file="model/growth.py"), None),
+    ):
+        work = prepared(store, tmp_path, embedder, "it fails in run_growth", plan, files=[current] if current is not None else [])
+        asked = work.messages("")[-1]["content"]
+        assert "Current version of model/growth.py:\n````python\nimport pandas\nedited = 'by hand'\n" in asked and "old = 1" not in asked
+        assert "def run_growth" not in asked  # the index still has the version before
+        draft = dict(make(FakeModel(fenced("import pandas\nfixed = 1")), work))["draft"]
+        # Its line endings and byte-order mark stay, and saving it offers the same place.
+        assert draft.data == b"\xef\xbb\xbfimport pandas\r\nfixed = 1\r\n" and draft.replaces == str(target)
+        assert draft.saved_to == "" and target.read_bytes().endswith(b"by hand'\r\n")
+
+    # A further change builds on the unsaved version, for the same place.
+    again = prepared(store, tmp_path, embedder, "and this", Plan("growth.py", change=True), files=[draft])
+    assert "fixed = 1" in again.messages("")[-1]["content"]
+    assert dict(make(FakeModel(fenced("x = 1")), again))["draft"].replaces == str(target)
+    # As another kind of file it's a new one, so it replaces nothing.
+    notebook = prepared(store, tmp_path, embedder, "as a notebook", Plan("growth.ipynb", change=True), files=[made])
+    assert dict(make(FakeModel(fenced("# %%\nx = 1")), notebook))["draft"].replaces == ""
+    # Deleted since: the version in the chat is what is left.
+    target.unlink()
+    gone = prepared(store, tmp_path, embedder, "fix it", Plan("growth.py", change=True), files=[made])
+    assert "old = 1" in gone.messages("")[-1]["content"]
+    with pytest.raises(WriteError, match="Couldn't read"):
+        prepared(store, tmp_path, embedder, "fix it", Plan("growth.py", change=True, file="model/growth.py"))
+
+
+def test_fixing_a_notebook_shows_its_errors_and_keeps_its_kernel(store, tmp_path, embedder):
+    path = tmp_path / "project" / "notebooks" / "plot.ipynb"
+    path.parent.mkdir()
+    notebook = json.loads(render(NOTEBOOK, "# %%\nprint(sites.age)").data)
+    notebook["metadata"] = {"kernelspec": {"display_name": "My env", "language": "python", "name": "my_env"}}
+    notebook["cells"][0]["outputs"] = [{"output_type": "error", "ename": "NameError", "evalue": "name 'sites' is not defined"}]
+    path.write_text(json.dumps(notebook))
+    current = Draft("plot.ipynb", "", b"", "", saved_to=str(path))
+    work = prepared(store, tmp_path, embedder, "it fails", Plan("plot.ipynb", change=True), files=[current])
+    asked = work.messages("")[-1]["content"]
+    for messages in (work.brief_messages(), work.messages("")):  # or the model takes it to be at the top of the project
+        assert "saved as `notebooks/plot.ipynb` in the project. A notebook runs in its own folder" in messages[0]["content"]
+    assert "# %%\nprint(sites.age)" in asked and "Cell 1 failed with NameError: name 'sites' is not defined" in asked
+    fixed = json.loads(dict(make(FakeModel(fenced("# %%\nsites = 1")), work))["draft"].data)
+    assert fixed["metadata"]["kernelspec"]["name"] == "my_env" and fixed["cells"][0]["outputs"] == []
+
+
+def test_changing_a_project_workbook_keeps_the_rest_of_it(store, tmp_path, embedder):
+    path = tmp_path / "project" / "inputs" / "model_input.xlsx"
+    plan = Plan("model_input.xlsx", change=True, file="inputs/model_input.xlsx")
+    work = prepared(store, tmp_path, embedder, "start in 2030", plan)
+    assert work.template.name == "model_input.xlsx" and "### inputs/model_input.xlsx" not in work.messages("")[-1]["content"]
+    edit = {"sheets": [{"name": "settings", "set": [{"where": {"name": "start"}, "column": "value", "value": 2030}]}]}
+    draft = dict(make(FakeModel(fenced(json.dumps(edit), "json")), work))["draft"]
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(draft.data))
+    assert book["settings"]["B2"].value == 2030 and book["stands"].max_row == 13
+    assert draft.replaces == str(path) and load_workbook(path)["settings"]["B2"].value == 2025  # not saved yet
+
+
+def test_lost_pictures_are_mentioned(template):
+    plain, _ = changed(template, {"name": "stands", "first": 3})
+    assert not any("pictures" in r for r in plain.remarks)
+    with zipfile.ZipFile(template.source, "a") as parts:
+        parts.writestr("xl/media/image1.png", b"png")
+    lost, _ = changed(template, {"name": "stands", "first": 3})
+    assert any("input.xlsx has pictures or charts that couldn't be copied" in r for r in lost.remarks)
+
+
+def test_files_that_cannot_be_read_back_say_why(tmp_path):
+    (tmp_path / "a.ipynb").write_text("not json")
+    with pytest.raises(WriteError, match="Couldn't read a.ipynb. It isn't a valid notebook"):
+        open_saved(tmp_path / "a.ipynb")
 
 
 # --- antai write -----------------------------------------------------------------------
@@ -664,6 +1077,14 @@ def test_antai_write_creates_the_file(tmp_path, monkeypatch, project):
     assert replaced.exit_code == 0 and model.efforts[-1] == "low"
     refused = antai_write(monkeypatch, project, model, tmp_path / "report.docx", "a report")
     assert refused.exit_code == 1 and "can't write .docx" in refused.output
+
+
+def test_antai_write_does_not_learn_the_file(tmp_path, monkeypatch, project):
+    model = FakeModel(fenced("def grow_twice():\n    return 2"), plan={"read": []})
+    result = antai_write(monkeypatch, project, model, project / "scripts" / "twice.py", "grow twice")
+    assert result.exit_code == 0 and (project / "scripts" / "twice.py").exists()
+    with Store(index_path(tmp_path / "home", project)) as store:
+        assert "scripts/twice.py" not in store.files()
 
 
 def test_antai_write_copies_a_workbook(tmp_path, monkeypatch, project):

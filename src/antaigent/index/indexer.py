@@ -128,7 +128,7 @@ def _sha1_file(f: SourceFile) -> str:
     return digest.hexdigest()
 
 
-def _decode(data: bytes) -> str:
+def decode_text(data: bytes) -> str:
     try:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -359,7 +359,7 @@ def learn(
                     elif ext in PDF_EXTENSIONS:
                         chunks = chunker.chunk_pages(read_pdf(loaded.data))
                     else:
-                        text = _decode(loaded.data)
+                        text = decode_text(loaded.data)
                         tree = chunker.parse(f.rel, text)
                         chunks = chunker.chunk(f.rel, text, tree)
                         graph = extractor.extract(f.rel, text, tree)
@@ -409,4 +409,4 @@ def _profile(f: SourceFile, ext: str, chunker: Chunker) -> list[Chunk]:
         head = fh.read(DATA_PREVIEW_BYTES)
     if b"\x00" in head[:8192]:
         raise ProfileError("binary")
-    return chunker.chunk(f.rel, _decode(head))
+    return chunker.chunk(f.rel, decode_text(head))

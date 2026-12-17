@@ -166,11 +166,11 @@ def test_asking_for_a_file_makes_one_to_save(tmp_path, embedder, qapp, monkeypat
         assert window.ask.turns[0].file.saved_to == ""
         target = project / "scripts" / "use_helper.py"
         save_as(target)
-        assert target.read_text() == "print(helper(1))\n" and f"Saved to {target}" in window.ask.view.toPlainText()
+        assert target.read_text() == "print(helper(1))\n" and "Saved to scripts/use_helper.py" in window.ask.view.toPlainText()
 
         # A follow-up changes that file, and an ordinary question still gets an answer.
         assert "print(helper(2))" in ask("use 2 instead")
-        assert "Current version of use_helper.py" in model.requests[1][-1]["content"]
+        assert "Current version of scripts/use_helper.py" in model.requests[1][-1]["content"]
         assert "It adds one." in ask("what does helper do?")
         assert window.ask.turns[2].file is None and "I made the file `use_helper.py`" in str(model.requests[2])
 
@@ -192,6 +192,101 @@ def test_asking_for_a_file_makes_one_to_save(tmp_path, embedder, qapp, monkeypat
         assert "use_helper.py" in window.ask.view.toPlainText()
         save_as(tmp_path / "later.py", "antai:save?t=1")
         assert (tmp_path / "later.py").read_text() == "print(helper(2))\n"
+    finally:
+        window.close()
+
+
+def test_a_saved_file_is_not_learned_but_can_be_fixed_from_any_chat(tmp_path, embedder, qapp, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from antaigent.gui.window import MainWindow
+
+    from .test_write import FakeModel, fenced
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    (project / "pkg" / "util.py").write_text("def helper(x):\n    return x + 1\n")
+    with Store(index_path(home, project)) as store:
+        learn(project, store, embedder)
+    Registry(home).touch(project)
+    new = {"action": "file", "name": "triple.py", "laid_out_like": None, "read": [], "change": None}
+    model = FakeModel(
+        fenced("def triple(x):\n    return helper(x) * 3"), "It adds one.", fenced("def triple(x):\n    return x * 3"),
+        plan=[new, {"action": "answer"}, {**new, "change": "triple.py"}, {"same_file": True}],
+    )
+    monkeypatch.setattr("antaigent.gui.workers._client", lambda settings, *models: model)
+    monkeypatch.setattr("antaigent.gui.workers.make_embedder", lambda client, settings: embedder)
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    monkeypatch.setattr(window, "show_error", lambda title, message: pytest.fail(f"{title}: {message}"))
+    offered = []
+
+    def ask(message: str) -> str:
+        window.ask.submit(message)
+        deadline = time.time() + 30
+        while window.ask.task is not None and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert window.ask.task is None and not window.ask.turns[-1].error, window.ask.turns[-1].error
+        return window.ask.view.toPlainText()
+
+    def save_as(chosen: Path, turn: int = 0) -> None:
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (offered.append(args[2]), (str(chosen), ""))[1])
+        window.ask._on_link(f"antai:save?t={turn}")
+
+    try:
+        ask("a script that triples")
+        target = project / "pkg" / "triple.py"
+        save_as(target)
+        assert window.job is None and window.paths == {"pkg/util.py"}  # it waits for Update
+        assert "joins the file list when you press Update" in window.ask.view.toPlainText()
+        assert window.chats.made_files(project) == ["pkg/triple.py"]
+
+        window.new_chat()
+        ask("what does helper do?")
+        target.write_text("# mine\ndef triple(x):\n    return helper(x) * 3\n")
+        page = ask("triple.py fails with NameError: name 'helper' is not defined")
+        assert "# mine" in model.requests[2][-1]["content"] and "A new version of pkg/triple.py" in page
+        assert target.read_text().startswith("# mine")  # not until it's saved
+        save_as(target, turn=1)
+        assert offered[-1] == str(target) and "return x * 3" in target.read_text()
+
+        # Learned, it's still marked as a file AntAIgent made.
+        with Store(index_path(home, project)) as store:
+            learn(project, store, embedder)
+        model.plans = [{"action": "answer"}]
+        page = ask("how does this project triple a number?")
+        assert "AntAIgent made pkg/triple.py in a chat. It is no evidence of how this project does things." in page
+        asked = model.requests[-1][-1]["content"]
+        mark = "from a file that you, AntAIgent, made in an earlier chat"
+        assert asked.count(mark) == 1 and asked.index(mark) < asked.index("### pkg/triple.py")
+    finally:
+        window.close()
+
+
+def test_projects_can_be_remembered_from_several_threads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: Registry(tmp_path).touch(tmp_path / f"p{n % 10}"), range(80)))
+    assert {root.name for root, _ in Registry(tmp_path).all()} == {f"p{n}" for n in range(10)}
+
+
+def test_open_folders_stay_open_after_an_update(tmp_path, embedder, qapp):
+    from antaigent.gui.window import MainWindow
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    for folder in ("docs", "pkg"):
+        (project / folder).mkdir(parents=True)
+        (project / folder / "a.py").write_text("x = 1\n")
+    with Store(index_path(home, project)) as store:
+        learn(project, store, embedder)
+    Registry(home).touch(project)
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    try:
+        window.sidebar.tree.topLevelItem(1).setExpanded(True)
+        window.refresh_views()
+        tree = window.sidebar.tree
+        assert [(tree.topLevelItem(i).text(0), tree.topLevelItem(i).isExpanded()) for i in (0, 1)] == [("docs", False), ("pkg", True)]
     finally:
         window.close()
 

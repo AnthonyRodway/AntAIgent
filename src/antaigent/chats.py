@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .projects import index_dir
+from .projects import index_dir, path_in
 from .write.draft import Draft
 
 _SCHEMA = """
@@ -158,6 +158,13 @@ class ChatStore:
         self.conn.execute(
             "INSERT OR REPLACE INTO files (turn_id, details, data) VALUES (?, ?, ?)", (turn_id, json.dumps(details), file.data)
         )
+
+    def made_files(self, root: Path) -> list[str]:
+        """The files in the project folder `root` that were made in a chat, the latest first.
+        Not those that were there already and only changed in one."""
+        rows = self.conn.execute("SELECT details FROM files ORDER BY turn_id DESC")
+        saved = [d["saved_to"] for d in (json.loads(details) for details, in rows) if d.get("saved_to") and not d.get("replaces")]
+        return list(dict.fromkeys(filter(None, (path_in(root, Path(path)) for path in saved))))
 
     def turns(self, conversation_id: int) -> list[SavedTurn]:
         rows = self.conn.execute(

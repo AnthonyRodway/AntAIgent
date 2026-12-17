@@ -71,6 +71,7 @@ class Prompt:
     files: tuple[str, ...] = ()  # other files to include in the same way
     notes: tuple[tuple[str, str], ...] = ()  # (title, text) sections to put first
     skip: tuple[str, ...] = ()  # files whose excerpts to leave out, as the notes show them
+    made: tuple[str, ...] = ()  # files AntAIgent made, whose excerpts are marked as such
 
 
 def _looks_like_code(token: str, marker: str | None) -> bool:
@@ -235,7 +236,7 @@ def gather(
         graph_lines += lines
         for d in defs[:2]:
             chunk = store.chunk_at(d.path, d.start_line)
-            if chunk is not None:
+            if chunk is not None and d.path not in prompt.skip:
                 definition_chunks.append(chunk)
     named_chunks: list[StoredChunk] = []
     for path in files:
@@ -283,7 +284,7 @@ def gather(
         hits = [h for pair in itertools.zip_longest(own_hits, hits) for h in pair if h is not None]
     messages, used = build_messages(
         question, hits, project, context_chars, notes=notes, history=history, itself=bool(own_hits),
-        system=prompt.system, label=prompt.label,
+        system=prompt.system, label=prompt.label, made=prompt.made,
     )
     own_ids = {id(h) for h in own_hits}
     return Context(messages, used, symbols, files, used_summaries, terms, sum(id(h) in own_ids for h in used))

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import PurePosixPath
 
 from .retrieval import Hit
@@ -49,6 +49,7 @@ def build_messages(
     itself: bool = False,
     system: str = SYSTEM_PROMPT,
     label: str = "Question",
+    made: Collection[str] = (),
 ) -> tuple[list[dict[str, str]], list[Hit]]:
     """Pack the notes, then the best excerpts that fit in the context budget.
 
@@ -56,6 +57,7 @@ def build_messages(
     earlier (question, answer) pairs from the same conversation; `itself` says that some
     excerpts are from AntAIgent's own files. `system` and `label` are the instructions and
     what the question is called, for prompts other than answering one (see write.draft).
+    Excerpts of the files in `made` are marked as from files AntAIgent made itself.
     Returns the messages and the hits that were used."""
     sections = [f"Project: {project}"]
     total = 0
@@ -68,6 +70,11 @@ def build_messages(
     used: list[Hit] = []
     for hit in hits:
         block = format_hit(hit)
+        if hit.chunk.path in made:
+            block = (
+                "The next excerpt is from a file that you, AntAIgent, made in an earlier chat. It isn't one of the project's own "
+                f"files and may be wrong. If you use it, say that you made it.\n{block}"
+            )
         if used and total + len(block) > context_chars:
             break
         blocks.append(block)

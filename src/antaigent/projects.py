@@ -10,8 +10,13 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
+
+# The app opens projects and learns them on different threads, and both update the list of
+# projects. Windows also refuses to replace a file that another thread is reading.
+_LIST_LOCK = threading.RLock()
 
 
 def _norm(root: Path) -> str:
@@ -29,6 +34,14 @@ def index_path(home: Path, root: Path) -> Path:
     return index_dir(home, root) / "index.db"
 
 
+def path_in(root: Path, path: Path) -> str | None:
+    """`path` as `root`'s index names it, or None if it isn't inside `root`."""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
 class Registry:
     """Remembers learned projects so `ask` works without repeating the folder path."""
 
@@ -37,7 +50,8 @@ class Registry:
 
     def _load(self) -> dict[str, dict]:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            with _LIST_LOCK:
+                return json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
 
@@ -48,9 +62,10 @@ class Registry:
         os.replace(tmp, self.path)
 
     def touch(self, root: Path) -> None:
-        data = self._load()
-        data[_norm(root)] = {"root": str(root.resolve()), "last_used": time.time()}
-        self._save(data)
+        with _LIST_LOCK:
+            data = self._load()
+            data[_norm(root)] = {"root": str(root.resolve()), "last_used": time.time()}
+            self._save(data)
 
     def all(self) -> list[tuple[Path, float]]:
         entries = [(Path(v["root"]), float(v.get("last_used", 0))) for v in self._load().values()]

@@ -17,6 +17,12 @@ argue against it, while the workbook itself shows what belongs together. What ca
 settled that way is reported: the old number of rows somewhere else, a number that points to
 nothing, or rows left out although they have what the request asks for.
 
+A table can also be a map: numbered rows and columns of cells, each with the number of the row
+beside it that applies there. Its size is fixed, so rows are never added to it or left out.
+
+When the project has several workbooks of a kind, the words they use in each column are known
+too (see vocabulary). The model is shown them, and a name it made up instead is reported.
+
 What the model writes is stored as values only: text that looks like a formula stays text,
 so a generated workbook can't run anything the template didn't.
 """
@@ -26,14 +32,18 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import io
+import itertools
 import json
 import re
+import unicodedata
+import zipfile
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .formats import EXCEL_VALUES, Rendered, WriteError, fenced
+from .formats import EXCEL_VALUES, Rendered, Unchanged, WriteError, fenced
 
 TEMPLATE_EXTENSIONS = (".xlsx", ".xlsm")
 SHOWN_ROWS = 5  # rows of each template sheet shown to the model, at most
@@ -43,6 +53,7 @@ CUT = "…"
 COUNTED_VALUES = 15  # up to this many different values in a column are listed with counts
 LISTED_VALUES = 60  # and up to this many without, if they fit in LISTED_CHARS
 LISTED_CHARS = 400
+VOCABULARY_ROWS = 500  # rows read of each sheet for the words its columns use
 PREVIEW_ROWS = 6
 PREVIEW_COLUMNS = 8
 NEW_ROWS_TOLD = 5  # new rows of a sheet written out in the remarks
@@ -54,6 +65,9 @@ _DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$")
 _LETTERS = re.compile(r"^[A-Z]{1,3}$")
 # A setting that counts something: nrows, n_stands, row_count, number_of_sites...
 _COUNTS = re.compile(r"(^|[^a-z])(n|num|no)(?=_|rows|$)|rows|count|number", re.IGNORECASE)
+# The size of a map: nrows and ncols.
+_ROWS, _COLUMNS = (re.compile(rf"(n|num|number)_?(of_)?{word}", re.IGNORECASE) for word in ("rows", "col(umn)?s"))
+_DASHES_AND_QUOTES = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"), **dict.fromkeys("\u2018\u2019", "'"), **dict.fromkeys("\u201c\u201d", '"')})
 _SHEET_NAME_BAD = re.compile(r"[\[\]:*?/\\]")
 MAX_SHEET_NAME = 31  # Excel's limit
 
@@ -238,10 +252,13 @@ class _Table:
     first: int  # its first and last columns, counted from 1
     last: int
     rows: list[list[_Cell]]  # below the header row
+    is_map: bool = False  # numbered rows and columns of cells that point to rows beside it
 
     def numbering(self) -> dict[int, int]:
         """The columns (counted from 0 in this table) that number its rows, and where each
         starts: 0, 1, 2... or 1, 2, 3..."""
+        if self.is_map:
+            return {0: 0}
         if len(self.rows) < 3:
             return {}
         found = {}
@@ -315,7 +332,8 @@ def _links(sheet: _Sheet) -> list[_Link]:
             for c in range(beside.last - beside.first + 1):
                 link = _Link(grid, beside, c)
                 pointing = link.pointing()
-                if beside is not grid and all(type(v) is int for v in pointing) and pointing <= link.keys():
+                nothing = {-1} if grid.is_map else set()
+                if beside is not grid and all(type(v) is int for v in pointing) and pointing <= link.keys() | nothing:
                     links.append(link)
                     break
             else:
@@ -362,9 +380,20 @@ def _read(ws) -> _Sheet:
             rows = [line[start:c] for line in body]
             while rows and all(cell.value is None for cell in rows[-1]):
                 rows.pop()
-            tables.append(_Table(start + 1, c, rows))
+            tables.append(_Table(start + 1, c, rows, _is_map(headers[start:c], rows)))
             start = None
+    if len(tables) == 1:  # nothing beside it to point to
+        tables[0].is_map = False
     return _Sheet(ws, top + 1, width, headers, tables)
+
+
+def _is_map(headers: list, rows: list[list[_Cell]]) -> bool:
+    """Whether a table has its columns numbered 0, 1, 2... after an unnamed one that numbers the
+    rows, and at least two of them. With one, it's a number for each row instead."""
+    return (
+        len(headers) > 2 and headers[0] is None and [str(h) for h in headers[1:]] == [str(n) for n in range(len(headers) - 1)]
+        and bool(rows) and [row[0].value for row in rows] == list(range(len(rows)))
+    )
 
 
 def _shown(value: object) -> object:
@@ -413,17 +442,29 @@ def _listing(sheet: _Sheet, shown: int) -> str:
             lines.append(f"Table in columns {_span(table)}: {_plural(len(table.rows), 'row')} below the header")
         headers = {_letter(c): _shown(sheet.headers[c - 1]) for c in range(table.first, table.last + 1)}
         lines.append("columns: " + _json(headers))
-        lines += [_json([_shown(cell.value) for cell in row]) for row in table.rows[:shown]]
-        if len(table.rows) > shown:
-            lines.append(f"... and {_plural(len(table.rows) - shown, 'more row')}")
+        most = shown * 2 if table.is_map else shown
+        lines += [_json([_shown(cell.value) for cell in row]) for row in table.rows[:most]]
+        if len(table.rows) > most:
+            lines.append(f"... and {_plural(len(table.rows) - most, 'more row')}")
         numbered = table.numbering()
-        if numbered:
+        if numbered and not table.is_map:
             columns = ", ".join(str(sheet.headers[table.first - 1 + c] or f"column {_letter(table.first + c)}") for c in numbered)
             lines.append(f"only numbering the rows, and kept in order for you: {columns}")
         link = links.get(table.first)
         if link is not None:
             key = _json(sheet.name_of(link.beside.first + link.key))
             points = ", ".join(str(v) for v in sorted(link.pointing())[:LISTED_VALUES])
+            if table.is_map:
+                lines.append(
+                    f"This is a map of {len(table.rows)} by {table.last - table.first} cells, and its size is fixed: never add rows to "
+                    f"it. Each cell holds the {key} of the row in columns {_span(link.beside)} that applies there. They use: {points}. "
+                    f"A row there with any other {key} has no effect. To use a new row, \"set\" cells of the map to its {key}, by the "
+                    "column's letter" + (
+                        f' and "where": {{"{_letter(table.first)}": [ROW NUMBERS]}}, with rows 0 to {len(table.rows) - 1}.'
+                        if len(table.rows) > 1 else '. Leave out "where", as the map has one row.'
+                    )
+                )
+                continue
             lines.append(
                 f"These numbers point to {key} in columns {_span(link.beside)}: they say which of those rows apply where. "
                 f"They use: {points}. A row there with any other {key} has no effect."
@@ -500,6 +541,8 @@ def _matching_rows(sheet: _Sheet, where: object) -> tuple[list[_Table], set[int]
 
     Tables with as many rows as the one compared are in step with it, a row for each of its
     rows, so they go together; a table of another length is left alone."""
+    if isinstance(where, dict) and set(where) == {"where"}:  # as it's written under "set"
+        where = where["where"]
     if not isinstance(where, dict) or not where:
         raise WriteError(f"Sheet {sheet.title!r}: the rows to change aren't given as {{COLUMN: [VALUES]}}.")
     found = [(*sheet.find(column), column, wanted) for column, wanted in where.items()]
@@ -521,7 +564,9 @@ def _matching_rows(sheet: _Sheet, where: object) -> tuple[list[_Table], set[int]
                 + (f" It holds: {held}." if held else "")
             )
         rows = matched
-    return [t for t in sheet.tables if len(t.rows) == size], rows, {(t.first, c) for t, c, *_ in found}
+    asked = found[0][0]
+    together = [t for t in sheet.tables if len(t.rows) == size and (t is asked or not (t.is_map or asked.is_map))]
+    return together, rows, {(t.first, c) for t, c, *_ in found}
 
 
 class _Editor:
@@ -568,9 +613,11 @@ class _Editor:
             raise WriteError(f"Sheet {sheet.title!r} has {given}, but a change is one of: {', '.join(_CHANGES)}.")
         self.touched = True
         if "rows" in spec:
+            rows = _in_order(sheet, spec["rows"])
             for table in sheet.tables:
-                table.rows, self.kept[table.first] = [], None
-            self._add(_in_order(sheet, spec["rows"]))
+                if not table.is_map or any(value is not None for row in rows for value in row[table.first - 1 : table.last]):
+                    table.rows, self.kept[table.first] = [], None
+            self._add(rows, replacing=True)
             if self.followers:
                 self.renumber()
         else:
@@ -583,17 +630,27 @@ class _Editor:
                 if all(c in self.numbering[first] for first, c in compared):
                     self._question_numbers()
                 for table in tables:
+                    if table.is_map:
+                        raise self._fixed_size(table)
                     self.keep(table, sorted(rows))
                 moved = True
             if isinstance(spec.get("first"), int) and not isinstance(spec["first"], bool):
-                for table in sheet.tables:
+                for table in (t for t in sheet.tables if not t.is_map):
                     self.keep(table, list(range(min(max(spec["first"], 0), len(table.rows)))))
                 moved = True
+            later = []
             for change in spec.get("set") or []:
-                self._set(change)
+                try:
+                    self._set(change)
+                except WriteError:
+                    if not spec.get("add_rows"):
+                        raise
+                    later.append(change)  # it may be about a row that is only added below
             if spec.get("add_rows"):
                 self._add(_in_order(sheet, spec["add_rows"]))
                 moved = True
+            for change in later:
+                self._set(change)
             if moved:
                 renumbered = self.renumber()
                 if renumbered:
@@ -620,9 +677,20 @@ class _Editor:
         value = self.full.get(value, value) if isinstance(value, str) else value
         return _Cell(value, styles[c] if c < len(styles) else None, written=True)
 
-    def _add(self, rows: list[list]) -> None:
+    def _fixed_size(self, table: _Table) -> WriteError:
+        size = len(self.original[table.first])
+        return WriteError(
+            f"Sheet {self.sheet.title!r}: columns {_span(table)} are a map of {size} by {table.last - table.first} cells, so it can't "
+            "have more or fewer rows. Name only the other table's columns, and \"set\" cells of the map to the new row's number."
+        )
+
+    def _add(self, rows: list[list], replacing: bool = False) -> None:
         """Add each table's part of the rows after its own last row."""
         sheet = self.sheet
+        for table in (t for t in sheet.tables if t.is_map):
+            given = sum(any(value is not None for value in row[table.first - 1 : table.last]) for row in rows)
+            if given and not (replacing and given == len(self.original[table.first])):
+                raise self._fixed_size(table)
         uneven = sum(len(row) != sheet.width for row in rows) if sheet.width else 0
         if uneven:
             self.problems.append(f"Sheet {sheet.title!r}: {uneven} row(s) don't have one value per column ({sheet.width}).")
@@ -644,7 +712,7 @@ class _Editor:
         found = []
         for table in self.sheet.tables:
             original = self.original[table.first]
-            if len(original) < 3 or table.first in self.followers:
+            if len(original) < 2 or table.first in self.followers:
                 continue
             filled = [
                 c for c in range(table.last - table.first + 1)
@@ -723,6 +791,12 @@ class _Editor:
             for c, start in self.numbering[table.first].items():
                 if (table.first, c) in self.compared and not self.links:  # IDs, when nothing depends on their order
                     continue
+                if any(link.grid.is_map and link.beside is table and link.key == c for link in self.links):
+                    # The map goes by these numbers, so they stay. New rows without one get the next.
+                    for row in table.rows:
+                        if row[c].value is None:
+                            row[c] = row[c]._replace(value=max((r[c].value for r in table.rows if type(r[c].value) is int), default=-1) + 1)
+                    continue
                 if any(row[c].value != start + r for r, row in enumerate(table.rows)):
                     for r, row in enumerate(table.rows):
                         row[c] = row[c]._replace(value=start + r)
@@ -734,12 +808,21 @@ class _Editor:
         found = []
         for link in self.links:
             key = self.sheet.name_of(link.beside.first + link.key)
-            pointing, columns = link.pointing(), _span(link.grid)
+            pointing, columns = link.pointing() - ({-1} if link.grid.is_map else set()), _span(link.grid)
             unused = {row[link.key].value for row in link.beside.rows if row[link.key].written} - pointing
             if unused:
                 found.append(
                     f"`{self.sheet.title}`: the new row with {key} {_json(min(unused, key=str))} has no effect, because the "
                     f"numbers in columns {columns}, which say which rows apply, are only: {', '.join(map(str, sorted(pointing)))}."
+                    + (" Set some cells of that map to it." if link.grid.is_map else "")
+                )
+            own = [row[link.key].value for row in self.original[link.beside.first]]
+            now = Counter(row[link.key].value for row in link.beside.rows)
+            shared = {row[link.key].value for row in link.beside.rows if row[link.key].written and now[row[link.key].value] > 1}
+            if shared and len(own) >= 3 and len(set(own)) == len(own):  # each row had its own
+                found.append(
+                    f"`{self.sheet.title}`: more than one row has {key} {', '.join(map(str, sorted(shared, key=str)))}, so they all apply "
+                    f"wherever columns {columns} say that. Every other row has a {key} of its own."
                 )
             gone = pointing - link.keys()
             if gone:
@@ -765,8 +848,65 @@ class _Editor:
                         target.value = cell.value
 
 
+def _map_sizes(editors: dict[str, _Editor]) -> set[int]:
+    """The rows and columns of the workbook's maps. Settings with these numbers are about the maps."""
+    maps = [table for editor in editors.values() for table in editor.sheet.tables if table.is_map]
+    return {n for table in maps for n in (len(table.rows), table.last - table.first)}
+
+
 def _sizes(sheets: list[_Sheet]) -> dict[tuple[str, int], tuple[int, bool]]:
     return {(s.title, t.first): (len(t.rows), bool(t.numbering())) for s in sheets for t in s.tables}
+
+
+def _keep_maps(editors: dict[str, _Editor]) -> list[str]:
+    """Keep the workbook right for its maps, whose size is fixed: settings that say how big they
+    are, and the rows that their cells still point to. Returns what was done."""
+    done = []
+    sizes = {
+        (len(table.rows), table.last - table.first)
+        for editor in editors.values() for table in editor.sheet.tables if table.is_map
+    }
+    for title, editor in editors.items():
+        sheet = editor.sheet
+        if editor.touched and len(sizes) == 1 and len(sheet.tables) == 1 and sheet.width <= 3:  # a sheet of settings
+            high, wide = next(iter(sizes))
+            for row in sheet.tables[0].rows:
+                label = next((cell.value for cell in row if isinstance(cell.value, str)), "")
+                size = high if _ROWS.fullmatch(label) else wide if _COLUMNS.fullmatch(label) else None
+                for c, cell in enumerate(row):
+                    if size is not None and cell.written and type(cell.value) is int and cell.value != size:
+                        done.append(f"{label} in `{title}` stays {size}, not {cell.value}: the maps on the other sheets are {high} by {wide} cells.")
+                        row[c] = cell._replace(value=size)
+        for link in (link for link in editor.links if link.grid.is_map and editor.kept[link.beside.first] is not None):
+            gone = link.pointing() - link.keys() - {-1}
+            needed = {r for r, row in enumerate(editor.original[link.beside.first]) if row[link.key].value in gone}
+            if needed:
+                editor.restore(link.beside, needed)
+                key = sheet.name_of(link.beside.first + link.key)
+                done.append(
+                    f"Kept {_plural(len(needed), 'more row')} of `{title}`, because the map still uses them "
+                    f"({key} {', '.join(map(str, sorted(gone)))})."
+                )
+    return done
+
+
+def _keep_settings(editors: dict[str, _Editor], words: Vocabulary) -> list[str]:
+    """Put back rows that were left out although every workbook of the kind has them, like the
+    settings a model drops when it lists only those it changes. Returns what was done."""
+    done = []
+    for title, editor in editors.items():
+        for table in editor.sheet.tables:
+            name = editor.sheet.headers[table.first - 1]
+            names = [row[0].value for row in editor.original[table.first]]
+            if len(set(names)) < len(names):  # not a column that names the rows
+                continue
+            there = {row[0].value for row in table.rows}
+            gone = {r for r, word in enumerate(names) if word in words.always.get((title, str(name)), ()) and word not in there}
+            if gone:
+                editor.restore(table, gone)
+                listed = ", ".join(str(names[r]) for r in sorted(gone))
+                done.append(f"Kept {listed} in `{title}`, as all of the project's workbooks of this kind have it.")
+    return done
 
 
 def _keep_in_line(editors: dict[str, _Editor], before: dict[tuple[str, int], tuple[int, bool]]) -> list[str]:
@@ -775,6 +915,7 @@ def _keep_in_line(editors: dict[str, _Editor], before: dict[tuple[str, int], tup
     model changed itself is left as it is. Returns what was done."""
     changes: dict[int, tuple[str, list[int], int]] = {}
     unclear: set[int] = set()
+    maps = _map_sizes(editors)
     for title, editor in editors.items():
         # A grid that points at the table beside it belongs to rows elsewhere: it follows.
         grids = {link.grid.first for link in editor.links} - editor.followers
@@ -796,6 +937,8 @@ def _keep_in_line(editors: dict[str, _Editor], before: dict[tuple[str, int], tup
                 first = table.first
                 grid = any(link.grid.first == first for link in editor.links) and first not in editor.followers
                 mine = editor.kept[first]
+                if table.is_map:
+                    continue
                 if before[(title, first)] != (size, True) or editor.added[first] or mine is None or (mine == kept and not added):
                     continue
                 if mine != list(range(size)):
@@ -813,7 +956,7 @@ def _keep_in_line(editors: dict[str, _Editor], before: dict[tuple[str, int], tup
                 editor.renumber()
                 editor.touched = True
                 done.append(f"`{title}` (columns {_span(table)}) has a numbered row for each row of `{source}`, so AntAIgent {' and '.join(what)}.")
-            if len(sheet.tables) != 1 or sheet.width > 3:
+            if len(sheet.tables) != 1 or sheet.width > 3 or size in maps:
                 continue
             for r, row in enumerate(sheet.tables[0].rows):  # a sheet of settings
                 label = next((cell.value for cell in row if isinstance(cell.value, str)), "")
@@ -884,14 +1027,16 @@ def _text_columns(sheet: _Sheet, table: _Table, rows: list[list[_Cell]]) -> dict
     }
 
 
-def _left_behind(sheets: list[_Sheet], before: dict[tuple[str, int], tuple[int, bool]]) -> list[str]:
+def _left_behind(
+    sheets: list[_Sheet], before: dict[tuple[str, int], tuple[int, bool]], maps: set[int]
+) -> list[str]:
     """Places that still hold the number of rows a table had before it got longer or shorter:
     a setting with that number, or another table with that many numbered rows."""
     now = _sizes(sheets)
     changes: dict[int, tuple[str, int]] = {}
     counted = {size for size, numbered in before.values() if numbered}  # the likelier ones to be counted
     for key, (size, numbered) in before.items():
-        if now[key][0] != size and (size >= 3 if numbered else size >= 5 and size not in counted):
+        if size not in maps and now[key][0] != size and (size >= 3 if numbered else size >= 5 and size not in counted):
             changes.setdefault(size, (key[0], now[key][0]))
     found = []
     for sheet in sheets:
@@ -942,8 +1087,153 @@ def _miscounted(editors: dict[str, _Editor], before: dict[tuple[str, int], tuple
     return found
 
 
-def from_template(template: Template, spec_text: str, request: str = "") -> Rendered:
-    """A copy of `template` with the model's changes, checked against the `request`."""
+@dataclass
+class Vocabulary:
+    """The words that the project's workbooks of a kind use, from what most of them hold."""
+
+    # (sheet, header): {word: how many workbooks have it}
+    columns: dict[tuple[str, str], Counter] = field(default_factory=dict)
+    # (sheet, {(header, word), (another header, word)}): words that a row of some workbook has
+    together: set[tuple[str, frozenset]] = field(default_factory=set)
+    # (sheet, header): the words that every one of at least three workbooks has there
+    always: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+
+
+def _settings(sheets: list[tuple[str, tuple, list[tuple]]]) -> set[tuple[str, str]]:
+    """The names in the first column of the sheets with up to three columns."""
+    return {
+        (title, row[0]) for title, header, rows in sheets if sum(h is not None for h in header) <= 3
+        for row in rows if row and isinstance(row[0], str)
+    }
+
+
+def vocabulary(sources: Iterable[Path], template: Template) -> Vocabulary:
+    """Reads the workbooks. Only columns that take one of a set of words, like a type or a
+    species, and not names or notes of their own: most of what they hold is in several.
+
+    Workbooks with a setting that the template lacks are left out. Some of their words may only
+    work with it, like types from a database that it names."""
+    from openpyxl import load_workbook
+
+    columns: dict[tuple[str, str], Counter] = {}
+    rows_held: set[tuple[str, tuple]] = set()
+    workbooks: Counter = Counter()
+
+    def read(source: Path | io.BytesIO) -> list[tuple[str, tuple, list[tuple]]]:
+        try:
+            book = load_workbook(source, read_only=True, data_only=True)
+        except Exception:  # openpyxl raises many kinds for files it can't read
+            return []
+        lines = [(ws.title, list(ws.iter_rows(values_only=True, max_row=VOCABULARY_ROWS)) or [()]) for ws in book.worksheets]
+        book.close()
+        return [(title, rows[0], rows[1:]) for title, rows in lines]
+
+    own = read(io.BytesIO(template.source) if isinstance(template.source, bytes) else template.source)
+    own_sheets, own_settings = {title for title, *_ in own}, _settings(own)
+    for source in sources:
+        sheets = read(source)
+        if any(setting not in own_settings for setting in _settings(sheets) if setting[0] in own_sheets):
+            continue
+        for title, header, rows in sheets:
+            held: dict[str, set[str]] = {}
+            lines = [
+                {h: v for h, v in zip(header, row) if isinstance(h, str) and isinstance(v, str) and v.strip() and len(v) <= SHOWN_CHARS}
+                for row in rows
+            ]
+            for line in lines:
+                for h, word in line.items():
+                    held.setdefault(h, set()).add(word)
+            for h, words in held.items():
+                workbooks[(title, h)] += 1
+                columns.setdefault((title, h), Counter()).update(sorted(words))
+            rows_held |= {(title, tuple(line.items())) for line in lines}
+
+    def recurs(counts: Counter) -> bool:
+        return sum(n for n in counts.values() if n > 1) >= sum(counts.values()) / 2
+
+    kept = {
+        key: counts for key, counts in columns.items()
+        if workbooks[key] >= 3 and len(counts) <= LISTED_VALUES and recurs(counts)
+    }
+    together = {
+        (sheet, frozenset(pair)) for sheet, row in rows_held
+        for pair in itertools.combinations([cell for cell in row if (sheet, cell[0]) in kept], 2)
+    }
+    always = {
+        key: {word for word, n in counts.items() if n == workbooks[key]} for key, counts in columns.items() if workbooks[key] >= 3
+    }
+    return Vocabulary(kept, together, always)
+
+
+def describe_vocabulary(words: Vocabulary, template: Template) -> str:
+    """The words for the columns the template has, most used first."""
+    held = {(sheet.title, str(h)) for sheet in map(_read, _load(template).worksheets) for h in sheet.headers if h is not None}
+    return "\n".join(
+        f"- {_json(header)} of {sheet}: {', '.join(_json(word) for word, _ in counts.most_common())}"
+        for (sheet, header), counts in words.columns.items() if (sheet, header) in held and set(counts) != {"?"}
+    )
+
+
+def _plain(word: str) -> str:
+    """For comparing words whatever their capitals, and the dashes and quotes models like."""
+    return " ".join(unicodedata.normalize("NFKC", word).translate(_DASHES_AND_QUOTES).casefold().split())
+
+
+def _use_known_spelling(editor: _Editor, words: Vocabulary) -> None:
+    for table in editor.sheet.tables:
+        for c in range(table.last - table.first + 1):
+            known = words.columns.get((editor.sheet.title, str(editor.sheet.headers[table.first - 1 + c])), ())
+            spelling = {_plain(word): word for word in known}
+            for row in table.rows:
+                if row[c].written and isinstance(row[c].value, str) and row[c].value not in known:
+                    row[c] = row[c]._replace(value=spelling.get(_plain(row[c].value), row[c].value))
+
+
+def _made_up(editor: _Editor, words: Vocabulary, request: str) -> list[str]:
+    """Words the model put in a column that no workbook of the kind uses there, or never in the
+    same row. Not if the template or the request has them."""
+    found = []
+    title, said = editor.sheet.title, _plain(request)
+    for table in editor.sheet.tables:
+        names = [str(editor.sheet.headers[table.first - 1 + c]) for c in range(table.last - table.first + 1)]
+        known = {c: words.columns[(title, name)] for c, name in enumerate(names) if (title, name) in words.columns}
+        original = editor.original[table.first]
+        own = {c: {row[c].value for row in original} for c in known}
+        own_pairs = {frozenset(((c, row[c].value), (d, row[d].value))) for row in original for c, d in itertools.combinations(known, 2)}
+        unknown: dict[str, None] = {}
+        apart: dict[str, None] = {}
+        for row in table.rows:
+            for c, counts in known.items():
+                value = row[c].value
+                if row[c].written and isinstance(value, str) and value != "?" and value not in counts and value not in own[c] and _plain(value) not in said:
+                    listed = ", ".join(_json(word) for word, _ in counts.most_common())
+                    unknown[
+                        f"`{title}`: none of the project's workbooks use {_json(value)} as {names[c]}, so it may not be "
+                        f"recognised. They use: {listed}."
+                    ] = None
+            strange = [
+                (c, d) for c, d in itertools.combinations(known, 2)
+                if (row[c].written or row[d].written) and row[c].value in known[c] and row[d].value in known[d]
+                and (title, frozenset(((names[c], row[c].value), (names[d], row[d].value)))) not in words.together
+                and frozenset(((c, row[c].value), (d, row[d].value))) not in own_pairs
+                and "?" not in (row[c].value, row[d].value)
+                and not (_plain(row[c].value) in said and _plain(row[d].value) in said)
+            ]
+            if strange:
+                pairs = "; ".join(f"{names[c]} {_json(row[c].value)} with {names[d]} {_json(row[d].value)}" for c, d in strange[:4])
+                apart[
+                    f"`{title}`: a row has values that no row of the project's workbooks has together, so they may not be valid: "
+                    f"{pairs}. Take such values from one existing row."
+                ] = None
+        found += [*unknown, *apart]
+    return found
+
+
+def from_template(template: Template, spec_text: str, request: str = "", words: Vocabulary | None = None) -> Rendered:
+    """A copy of `template` with the model's changes, checked against the `request` and the
+    `words` that other workbooks of its kind use."""
+    if spec_text.strip() in ("{}", "[]", '{"sheets": []}', '{"sheets":[]}'):
+        raise Unchanged(f"The model didn't change anything in {template.name}.")
     specs = _sheets(spec_text)
     book = _load(template)
     sheets = [_read(ws) for ws in book.worksheets]
@@ -979,16 +1269,21 @@ def from_template(template: Template, spec_text: str, request: str = "") -> Rend
                 sheets[sheets.index(sheet)] = again
                 editors[sheet.title] = _Editor(again)
     if not changed and not any(editor.touched for editor in editors.values()):
-        raise WriteError(" ".join(failed) or f"The model didn't change anything in {template.name}.")
+        if failed:
+            raise WriteError(" ".join(failed))
+        raise Unchanged(f"The model didn't change anything in {template.name}.")
     problems += [f"{why} So `{template.name}` was followed there instead." for why in failed]
-    in_line = _keep_in_line(editors, before)
+    words = words or Vocabulary()
+    for editor in editors.values():
+        _use_known_spelling(editor, words)
+    in_line = _keep_settings(editors, words) + _keep_maps(editors) + _keep_in_line(editors, before)
     kept, unmatched = _keep_looked_up(editors)
     in_line += kept
     problems += unmatched
     grids = {title for title, editor in editors.items() if {link.grid.first for link in editor.links} - editor.followers}
     for title, editor in editors.items():
         if editor.touched:
-            problems += editor.broken_links() + editor.gaps() + editor.left_out(request)
+            problems += editor.broken_links() + editor.gaps() + editor.left_out(request) + _made_up(editor, words, request)
             problems += [] if title in grids else editor.by_number
             remarks += editor.new_rows()
             editor.write()
@@ -996,12 +1291,21 @@ def from_template(template: Template, spec_text: str, request: str = "") -> Rend
         problems += editor.problems
         remarks += editor.remarks
     remarks += in_line
-    problems += _left_behind(sheets, before) + _miscounted(editors, before)
+    problems += _left_behind(sheets, before, _map_sizes(editors)) + _miscounted(editors, before)
+    data = _saved(book)
+    if _drawn(data) < _drawn(template.source):
+        remarks.append(f"{template.name} has pictures or charts that couldn't be copied, so this file is without them.")
     description = f"{len(changed)} of {_plural(len(book.sheetnames), 'sheet')} changed ({', '.join(changed)})"
     if isinstance(template.source, Path):  # otherwise it's a new version of the same file
         description = f"copy of {template.name}, {description}"
     preview = [_preview(book[title], editors.get(title)) for title in changed]
-    return Rendered(_saved(book), description, problems, remarks, preview)
+    return Rendered(data, description, problems, remarks, preview)
+
+
+def _drawn(workbook: Path | bytes) -> int:
+    """How many pictures and charts a workbook holds. openpyxl can leave them out of a copy."""
+    with zipfile.ZipFile(io.BytesIO(workbook) if isinstance(workbook, bytes) else workbook) as parts:
+        return sum(name.startswith(("xl/media/", "xl/charts/chart")) for name in parts.namelist())
 
 
 def _preview(ws, editor: _Editor | None = None) -> dict[str, Any]:

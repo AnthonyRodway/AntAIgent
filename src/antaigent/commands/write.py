@@ -10,6 +10,7 @@ import typer
 from rich.markdown import Markdown
 from rich.markup import escape
 
+from ..chats import ChatStore, chats_path
 from ..config import Settings
 from ..llm.backend import Backend, ModelError
 from ..llm.embed import make_embedder
@@ -70,7 +71,8 @@ def write(
                     if total:  # only shown when some of AntAIgent's files changed
                         status.update(f"Learning AntAIgent's own files ({done}/{total})...")
 
-                plan = plan_target(client, chat_model, store, file.name, request)
+                made = _made_files(settings, root)
+                plan = plan_target(client, chat_model, store, file.name, request, made)
                 if like is not None:
                     inside = like.is_relative_to(root)
                     plan = Plan(plan.name, like.relative_to(root).as_posix() if inside else str(like), plan.read)
@@ -83,7 +85,7 @@ def write(
                         complete=lambda messages, max_tokens: client.complete(
                             chat_model, messages, think=settings.think, max_tokens=max_tokens
                         )[0],
-                        own=own,
+                        own=own, made=made,
                     )
         except (ModelError, WriteError) as exc:
             fail(str(exc))
@@ -115,6 +117,15 @@ def write(
         print_sources(context.hits)
     print_speed(stats)
     console.print("[dim]A model wrote this file: read it through before you run or rely on it.[/]")
+
+
+def _made_files(settings: Settings, root: Path) -> list[str]:
+    """The project's files that were made in the app's chats, so aren't examples to follow."""
+    db = chats_path(settings.home, root)
+    if not db.exists():
+        return []
+    with ChatStore(db) as chats:
+        return chats.made_files(root)
 
 
 def _check_like(like: Path, kind: str) -> None:

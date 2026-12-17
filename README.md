@@ -211,8 +211,26 @@ AntAIgent works out whether you want an answer or a file. For a file, it:
    marked, and new rows are written out in full. Nothing is saved until you click and choose
    where. **Show in folder** then shows it in Explorer, without opening it.
 
+A saved file isn't learned by itself, so look it over first. Press **Update** when you want it in
+the **Files** list and in answers. AntAIgent remembers which files it made: it doesn't take them
+as examples of how your project does things, unless you name one.
+
 Follow up to change it: *make it run to 2100 instead*, then *and add a wildfire in 2050*. Each
 change builds on the file as it is now. Files are kept with the chat, so you can save one later.
+
+**If a file doesn't work**, say what happens, or paste the error: *it fails with KeyError:
+'age'*. This works in any chat and for any file in the project, if you name it: *fix
+plot_yields.ipynb, the second cell fails*. AntAIgent starts from the file on your disk, so your
+own edits are kept, and it can see the errors saved in a notebook. **Save...** then offers the
+same place, and the file there is only replaced if you say so. To hear what is wrong without
+getting a new version, ask a question instead: *why does it fail?*
+
+**If a file isn't laid out like yours**, say so: *follow the same format as the other input
+files*. AntAIgent then makes it again from one of them, instead of changing the one it got wrong.
+It follows the file you name (*like run 8.1*). If you don't name one, it picks the most typical:
+for a workbook, one with the sheets that most of the project's workbooks have. The line under the
+file's name says which it copied, as in *copy of run2_1_input.xlsx*. A notebook for a workbook
+follows the notebook that goes with the copied one.
 
 From the terminal, `antai write` does the same for a file you name, and saves it straight away:
 
@@ -243,11 +261,24 @@ then keeps the rest of the workbook in line, and lists what it did:
 - A table on another sheet with one numbered row for each of the rows loses or gains the same
   ones.
 - A setting that counts them, such as `nrows`, gets the new number.
-- Rows that the remaining ones are looked up in, such as each stand's yield curve, are kept.
+- Rows that the remaining ones are looked up in, such as each stand's yield curve, are kept. So
+  are settings that all of the project's workbooks of that kind have, such as `simulation_start`.
+- A map of cells (`nrows` by `ncols`) that says which row applies where keeps its size.
 
-What it can't settle is shown as **Check**: rows left out although they hold what you asked for, a
-new row that leaves gaps or that nothing in the workbook points to, or a count that no longer
-adds up. A value that is simply wrong can't be caught this way, so look at what is marked. Charts and pictures aren't copied. To choose the
+If the project has at least three workbooks of a kind, AntAIgent also reads which words they use in
+each column, such as the disturbance types, and tells the model to choose from them.
+
+What it can't settle is shown as **Check**:
+
+- A name that none of those workbooks use, or values that none of them have in one row.
+- A workbook that isn't laid out like any of the project's.
+- Rows left out although they hold what you asked for.
+- A new row that leaves gaps, or that nothing in the workbook points to.
+- A count that no longer adds up.
+
+No **Check** doesn't mean that the file works: AntAIgent doesn't know the rules of the program
+that reads it, so run it before you rely on it.
+Pictures and some charts can't be copied, and the notes say so when any are lost. To choose the
 workbook yourself, name it in your message, or use `--like path\to\workbook.xlsx` with
 `antai write`.
 
@@ -255,10 +286,12 @@ workbook yourself, name it in your message, or use `--like path\to\workbook.xlsx
 
 - **Read the file through before you use it.** The model can still get things wrong, and
   AntAIgent never runs what it makes. The notes under the file say what was assumed.
-- **It takes about half a minute**, or up to two when a check sends it back. Files are written at medium reasoning effort
-  (`ANTAI_WRITE_THINK`), even if answers use `high`: at high, gpt-oss tends to reason until
-  the context window is full and never starts the file. If it says it *ran out of room*, ask for
-  something smaller, or raise `ANTAI_NUM_CTX`.
+- **It takes about half a minute**, or up to three when a check sends it back. Files are written
+  at medium reasoning effort (`ANTAI_WRITE_THINK`), even if answers use `high`: at high, gpt-oss
+  tends to reason until the context window is full and never starts the file. If it says it
+  *ran out of room*, ask for something smaller, or raise `ANTAI_NUM_CTX`.
+- **Long files can't be changed here.** The model writes the whole file again, so the limit is
+  16,000 characters. For a longer one, ask what to change and edit it yourself.
 - **New tables should be small.** The model writes every new row itself, so ask for tens of
   rows, not thousands. For more, ask for a script that makes the file.
 
@@ -357,7 +390,7 @@ window, so you can pin it to the taskbar. It has:
 
 - **Ask**: a chat about the project. Answers stream in as formatted Markdown, follow-up
   questions remember the conversation, and every `path:start-end` citation is a link that
-  opens the file at those lines. It also [makes files](#writing-files) when you ask for one.
+  opens the file at those lines. It also [makes and fixes files](#writing-files) when you ask.
 - **Search**: hybrid search results with a preview of each excerpt.
 - **File**: the source with syntax colouring and the cited lines highlighted, next to the
   file's summary, outline, imports and the files that import it.
@@ -568,7 +601,7 @@ src/antaigent/
 | `cli.py` | Creates the `antai` app and registers each command from `commands/`. |
 | `config.py` | Holds every setting and its default, and reads `ANTAI_*` environment variable overrides. |
 | `projects.py` | Decides where each project's index is stored under `~/.antai`, and remembers learned folders so commands know which project you mean. |
-| `chats.py` | Saves the app's conversations per project in `chats.db`, with the files made in them, beside the index so rebuilds don't erase them. |
+| `chats.py` | Saves the app's conversations per project in `chats.db`, with the files made in them, beside the index so rebuilds don't erase them. Also says which of the project's files were made in a chat. |
 | `self_knowledge.py` | Finds AntAIgent's own folder, keeps the index of its README and code (`itself.db`) up to date, and decides when a question is about AntAIgent ([more](#questions-about-antaigent-itself)). |
 | `__main__.py` | Lets you run the tool as `python -m antaigent` as well as `antai`. |
 | `ingest/walker.py` | Finds the files worth indexing in a folder, applying `.gitignore`, `.antaiignore` and the built-in skip lists. |
@@ -590,9 +623,9 @@ src/antaigent/
 | `query/keywords.py` | For indexes without embeddings: asks the chat model which search terms the answer is likely to contain. |
 | `query/context.py` | Gathers everything for one question: the search results, the project overview, relevant summaries, and graph facts about the symbols and files the question names. For a question about AntAIgent, it adds the best excerpts of AntAIgent's own files. Used by both `ask` and the app. |
 | `query/answer.py` | Builds the prompt for the chat model: the instructions, the gathered notes, earlier turns of the conversation, and as many excerpts as fit the context budget. |
-| `write/plan.py` | Decides whether a message wants an answer or a file, and for a file, its name, the workbook to copy and the project files to read. |
-| `write/draft.py` | Makes a file from that plan: gathers the project's material, has the model describe the file and then write it, sends a problem back to the model once, and saves the file without replacing an existing one unless asked. Used by the app and `antai write`. |
-| `write/formats.py` | The kinds of file AntAIgent writes, what the model is told about each, and how its reply becomes the file: text as written, a notebook from a `# %%` script. Also checks each file without running it. |
+| `write/plan.py` | Decides whether a message wants an answer, a new file or a change to one that exists, and for a file, its name, the project file to follow and those to read. Finds the project's most typical workbook, and keeps files made in chats from being followed. |
+| `write/draft.py` | Makes a file from that plan: gathers the project's material, and for a change the file as it is on disk, has the model describe the file and then write it, sends a problem back to the model once, and saves the file without replacing an existing one unless asked. Used by the app and `antai write`. |
+| `write/formats.py` | The kinds of file AntAIgent writes, what the model is told about each, and how its reply becomes the file: text as written, a notebook from a `# %%` script. Also reads a notebook back as such a script, and checks each file without running it. |
 | `write/excel.py` | Excel workbooks from the model's JSON: from scratch, or as a copy of an existing workbook with rows kept, changed or added. Shows the model what a workbook holds, keeps row numbers, matching rows and counts in line, and reports what it can't. |
 
 **`commands/`**, one file per command:

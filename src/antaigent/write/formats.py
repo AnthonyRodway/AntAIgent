@@ -7,6 +7,8 @@ becomes the file.
 - Excel workbooks: the model describes the sheets, columns and rows as JSON, and openpyxl
   writes the workbook, either from scratch or as a copy of an existing one (see excel.py).
 
+A saved notebook can be read back as such a script, for the model to change.
+
 Each is checked as far as it can be without running it (Python syntax, valid JSON, one
 value per column), and what looks wrong is reported.
 """
@@ -14,6 +16,7 @@ value per column), and what looks wrong is reported.
 from __future__ import annotations
 
 import ast
+import codecs
 import csv
 import io
 import json
@@ -26,11 +29,15 @@ from typing import TYPE_CHECKING, Any
 from ..ingest.walker import SKIP_EXTENSIONS
 
 if TYPE_CHECKING:
-    from .excel import Template
+    from .excel import Template, Vocabulary
 
 
 class WriteError(Exception):
     """The file can't be written. The message is written to be shown as it is."""
+
+
+class Unchanged(WriteError):
+    """The model had nothing to change in the workbook that it was given to copy."""
 
 
 @dataclass(frozen=True)
@@ -127,15 +134,18 @@ def file_format(path: Path) -> FileFormat:
     return FileFormat("text", name, language, instructions)
 
 
-def render(fmt: FileFormat, body: str, template: Template | None = None, request: str = "") -> Rendered:
+def render(
+    fmt: FileFormat, body: str, template: Template | None = None, request: str = "", words: Vocabulary | None = None
+) -> Rendered:
     """The file, from what the model wrote in its code block. `template` is the workbook an
-    Excel file is a copy of, if it is one, and `request` what was asked for."""
+    Excel file is a copy of, if it is one, `request` what was asked for, and `words` those that
+    workbooks of its kind use in each column."""
     if fmt.kind == "notebook":
         return _notebook(body)
     if fmt.kind == "excel":
         from . import excel
 
-        return excel.from_template(template, body, request) if template is not None else excel.new_workbook(body)
+        return excel.from_template(template, body, request, words) if template is not None else excel.new_workbook(body)
     text = body if body.endswith("\n") else body + "\n"
     lines = text.count("\n")
     return Rendered(text.encode("utf-8"), f"{lines:,} line{'s' if lines != 1 else ''}", _check_text(fmt.language, text))
@@ -218,6 +228,8 @@ def _notebook(script: str) -> Rendered:
     if not cells:
         raise WriteError("The model's notebook has no cells.")
     problems = []
+    if not any(_CELL_MARKER.match(line) for line in script.splitlines()):
+        problems.append("It's one long script, not a notebook: it has no `# %%` lines to start its cells.")
     for n, (kind, source) in enumerate(cells, 1):
         # IPython's %magics and !commands aren't Python; blank them to check the rest.
         plain = "\n".join("" if line.lstrip().startswith(("%", "!")) else line for line in source.split("\n"))
@@ -235,6 +247,41 @@ def _notebook(script: str) -> Rendered:
     }
     data = json.dumps(document, indent=1, ensure_ascii=False) + "\n"
     return Rendered(data.encode("utf-8"), f"{len(cells)} cell{'s' if len(cells) != 1 else ''}", problems)
+
+
+def read_notebook(data: bytes) -> tuple[str, list[str]]:
+    """A notebook as (the percent-format script it would be made from, the errors its cells
+    showed when it was last run)."""
+    script, errors = [], []
+    try:
+        for cell in json.loads(data.decode("utf-8-sig"))["cells"]:
+            source = "".join(cell["source"]).strip("\n")
+            if not source.strip():
+                continue
+            if cell["cell_type"] == "code":
+                script.append(f"# %%\n{source}")
+            else:
+                script.append("\n".join(["# %% [markdown]", *(f"# {line}".rstrip() for line in source.split("\n"))]))
+            errors += [
+                f"Cell {len(script)} failed with {output.get('ename')}: {output.get('evalue')}"
+                for output in cell.get("outputs", []) if output.get("output_type") == "error"
+            ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise WriteError("It isn't a valid notebook.") from None
+    return "\n\n".join(script), errors
+
+
+def keep_form(fmt: FileFormat, data: bytes, before: bytes) -> bytes:
+    """A new version of the file `before`, with what the model isn't shown as it was: the
+    kernel a notebook runs in, or a text file's line endings and byte-order mark."""
+    if fmt.kind == "notebook":
+        document = json.loads(data)
+        document["metadata"] = json.loads(before.decode("utf-8-sig")).get("metadata") or document["metadata"]
+        return (json.dumps(document, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    if fmt.kind == "text":
+        data = data.replace(b"\n", b"\r\n") if b"\r\n" in before else data
+        return codecs.BOM_UTF8 + data if before.startswith(codecs.BOM_UTF8) else data
+    return data
 
 
 def _cell(kind: str, source: str) -> dict:

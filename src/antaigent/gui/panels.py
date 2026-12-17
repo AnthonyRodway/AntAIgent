@@ -48,6 +48,7 @@ from ..index.store import Store
 from ..index.summarize import file_text
 from ..ingest.chunking import page_number
 from ..ingest.pdf import PDF_EXTENSIONS
+from ..projects import path_in
 from ..query.context import CODE_KINDS
 from ..query.retrieval import Hit
 from ..write.draft import Draft, copied_name, partial_file, save
@@ -139,6 +140,7 @@ class AskPanel(QWidget):
         self._warming: threading.Thread | None = None
         self._warmed_at = float("-inf")
         self._save_folder: Path | None = None  # where a file was last saved
+        self._made: set[str] = set()  # the project's files that were made in any chat
 
         self.view = Browser()
         self.view.link.connect(self._on_link)
@@ -212,11 +214,18 @@ class AskPanel(QWidget):
         chats = self.main.chats
         if self.task is not None or chats is None:
             return False
+        self._find_made()
         self.turns = [Turn.restore(t) for t in chats.turns(conversation_id)]
         self.conversation_id = conversation_id
         self.render()
         self.view.scroll_to_end()
         return True
+
+    def _find_made(self) -> list[str]:
+        chats, root = self.main.chats, self.main.root
+        made = chats.made_files(root) if chats is not None and root is not None else []
+        self._made = set(made)
+        return made
 
     def abandon(self) -> None:
         """Stop a streaming answer without saving it, e.g. when switching projects."""
@@ -267,11 +276,13 @@ class AskPanel(QWidget):
         if not question or self.task is not None or self.main.root is None:
             return
         history = [(t.question, _said(t)) for t in self.turns if t.done and _said(t)][-3:]
-        current = next((t.file for t in reversed(self.turns) if t.file is not None), None)
+        files = [t.file for t in reversed(self.turns) if t.file is not None]
+        made = self._find_made()
+        requests = [t.question for t in self.turns if t.file is not None]
         self.turns.append(Turn(question))
         self._warmed_at = time.monotonic()  # asking keeps the models loaded too
         self.input.clear()
-        job = ask_job(self.main.settings, self.main.root, question, history, self.think.currentText(), current)
+        job = ask_job(self.main.settings, self.main.root, question, history, self.think.currentText(), files, made, requests)
         task = Task(job, self)
         task.event.connect(self._on_event)
         task.failed.connect(self._on_failed)
@@ -360,7 +371,7 @@ class AskPanel(QWidget):
         if file is None or main.root is None:
             return
         suffix = Path(file.name).suffix
-        start = file.saved_to or str((self._save_folder or main.root) / file.name)
+        start = file.saved_to or file.replaces or str((self._save_folder or main.root) / file.name)
         chosen, _ = QFileDialog.getSaveFileName(self, "Save file", start, f"{file.format.name} (*{suffix})")
         if not chosen:
             return
@@ -481,6 +492,10 @@ class AskPanel(QWidget):
                 link(file_link(path, start, end), f"{path}:{start}-{end}", theme) for path, start, end in turn.sources
             )
             out.append(f"<p style='margin-top: 8px;'>{muted('Sources: ', theme)}{sources}</p>")
+            made = sorted({path for path, _, _ in turn.sources} & self._made)
+            if made and turn.file is None:  # models don't say so, even when told
+                text = f"AntAIgent made {', '.join(made)} in a chat. {'It is' if len(made) == 1 else 'They are'} no evidence of how this project does things."
+                out.append(f"<p>{muted(esc(text), theme)}</p>")
         if turn.stats:
             out.append(f"<p>{muted(_speed(turn.stats), theme)}</p>")
         return "".join(out)
@@ -503,9 +518,14 @@ class AskPanel(QWidget):
             f'<td width="130" align="right" valign="middle">{button}</td></tr></table>'
         ]
         if file.saved_to:
-            out.append(
-                f"<p>Saved to {esc(file.saved_to)}&nbsp; {link(f'antai:reveal?t={n}', 'Show in folder', theme)}</p>"
-            )
+            place = self._project_path(file.saved_to)
+            reveal = link(f"antai:reveal?t={n}", "Show in folder", theme)
+            out.append(f"<p>Saved to {esc(place or file.saved_to)}&nbsp; {reveal}</p>")
+            if place is not None:
+                out.append(f"<p>{muted('It joins the file list when you press Update.', theme)}</p>")
+        elif file.replaces:
+            old = self._project_path(file.replaces) or file.replaces
+            out.append(f"<p>A new version of {esc(old)}, which stays as it is until you save this one over it.</p>")
         out += [f'<div style="color: {amber};">{markdown_html("**Check:** " + p, theme)}</div>' for p in file.problems]
         if file.format.kind == "excel":
             out += [_sheet_html(sheet, theme) for sheet in file.preview]
@@ -524,6 +544,10 @@ class AskPanel(QWidget):
         if not file.saved_to:
             out.append(button)  # again, as the view ends up here when the file is finished
         return "".join(out)
+
+
+    def _project_path(self, path: str) -> str | None:
+        return path_in(self.main.root, Path(path)) if self.main.root is not None else None
 
 
 def _sheet_html(sheet: dict, theme) -> str:
@@ -1142,7 +1166,12 @@ class Sidebar(QTabWidget):
             if answer == QMessageBox.StandardButton.Yes:
                 self.main.delete_chat(conversation_id)
 
+    def _folder_items(self) -> list[QTreeWidgetItem]:
+        items = self.tree.findItems("", Qt.MatchFlag.MatchContains | Qt.MatchFlag.MatchRecursive)
+        return [item for item in items if item.childCount()]
+
     def refresh_files(self) -> None:
+        open_folders = {item.data(0, Qt.ItemDataRole.UserRole)[1] for item in self._folder_items() if item.isExpanded()}
         self.tree.clear()
         store = self.main.store
         if store is None:
@@ -1180,6 +1209,9 @@ class Sidebar(QTabWidget):
         self.tree.sortItems(0, Qt.SortOrder.AscendingOrder)
         if needle:
             self.tree.expandAll()
+            return
+        for item in self._folder_items():
+            item.setExpanded(item.data(0, Qt.ItemDataRole.UserRole)[1] in open_folders)
 
     def refresh_symbols(self) -> None:
         self.symbol_list.clear()
