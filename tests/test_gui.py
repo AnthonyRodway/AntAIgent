@@ -196,6 +196,120 @@ def test_asking_for_a_file_makes_one_to_save(tmp_path, embedder, qapp, monkeypat
         window.close()
 
 
+@pytest.mark.parametrize("earlier", [0, 1, 3, 12])
+def test_the_chat_follows_an_answer_until_the_user_scrolls_away(tmp_path, embedder, qapp, monkeypatch, earlier):
+    """Also below long earlier answers, whose height Qt only estimates at first."""
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QTextCursor, QWheelEvent
+
+    from antaigent.gui.panels import Turn
+    from antaigent.gui.window import MainWindow
+
+    class StandInTask:
+        """Does nothing: the test sends the answer itself."""
+
+        def __init__(self, *args):
+            self.event = self.failed = self.finished = SimpleNamespace(connect=lambda f: None, disconnect=lambda: None)
+            self.start = self.stop = self.wait = lambda *args: None
+
+    monkeypatch.setattr("antaigent.gui.panels.Task", StandInTask)
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    (project / "a.py").write_text("x = 1\n")
+    with Store(index_path(home, project)) as store:
+        learn(project, store, embedder)
+    Registry(home).touch(project)
+    window = MainWindow(Settings(home=home, ollama_url="http://127.0.0.1:9"), project)
+    window.resize(1200, 800)
+    window.show()
+    ask, view = window.ask, window.ask.view
+    bar = view.verticalScrollBar()
+
+    def wait(seconds: float) -> None:
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+
+    def stream(n: int, kind: str = "content") -> None:
+        for i in range(n):
+            ask._on_event(kind, f"Line {i} of the new answer, with enough words to fill some of it.\n\n")
+            wait(0.03)
+        wait(0.3)
+
+    def wheel(pixels: int) -> None:
+        middle = QPointF(view.viewport().rect().center())
+        qapp.sendEvent(view.viewport(), QWheelEvent(
+            middle, view.viewport().mapToGlobal(middle), QPoint(0, pixels), QPoint(0, pixels),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        ))
+
+    def below() -> int:
+        """How much of the chat is below what is shown."""
+        height = view.document().documentLayout().documentSize().toSize().height()
+        return max(0, height - view.viewport().height()) - bar.value()
+
+    answer = "\n\n".join(f"Paragraph {i}: " + "some words of an answer " * 14 + "\n\n```python\ny = 1\n```" for i in range(10))
+    try:
+        ask.turns = [Turn(f"Question {i}", answer, done=True) for i in range(earlier)]
+        ask.render()
+        ask.submit("A follow-up")
+        wait(0.3)
+        assert below() == 0
+        stream(12, "thinking")
+        stream(25)
+        assert below() == 0 and bar.value() > 0
+
+        # Scrolled up, even a little, it stays there, with what was selected still selected.
+        wheel(40)
+        place = bar.value()
+        assert below() > 0
+        if earlier:
+            cursor = QTextCursor(view.document())
+            cursor.setPosition(5)
+            cursor.setPosition(15, QTextCursor.MoveMode.KeepAnchor)
+            view.setTextCursor(cursor)
+            selected, place = view.textCursor().selectedText(), bar.value()
+        stream(5)
+        assert bar.value() == place and below() > 0
+        assert not earlier or view.textCursor().selectedText() == selected
+        # Dragged with the mouse, the scroll bar goes where it's dragged.
+        bar.setSliderDown(True)
+        for place in (bar.maximum() // 3, bar.maximum() // 2):
+            bar.setSliderPosition(place)
+            stream(2)
+            assert bar.value() == place
+        bar.setSliderDown(False)
+
+        # Back at the end it follows again, also when the window changes size.
+        bar.setSliderPosition(bar.maximum())
+        stream(5)
+        assert below() == 0
+        window.resize(900, 600)
+        wait(0.3)
+        assert below() == 0
+        ask.task = None
+        ask.turns[-1].done = True
+        ask.render(follow=True)
+        wait(0.3)
+        assert below() == 0
+
+        # A saved chat opens at its end.
+        ask._save(ask.turns[-1])
+        for turn in ask.turns[:-1]:
+            window.chats.add_turn(ask.conversation_id, turn)
+        chat = ask.conversation_id
+        window.new_chat()
+        window.open_chat(chat)
+        wait(0.3)
+        assert below() == 0 and bar.value() > 0
+    finally:
+        ask.task = None
+        window.close()
+
+
 def test_a_new_workbook_is_shown_as_tables(tmp_path, embedder, qapp):
     from antaigent.gui.panels import Turn
     from antaigent.gui.window import MainWindow

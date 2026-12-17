@@ -215,7 +215,7 @@ class AskPanel(QWidget):
         self.turns = [Turn.restore(t) for t in chats.turns(conversation_id)]
         self.conversation_id = conversation_id
         self.render()
-        QTimer.singleShot(0, lambda: self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum()))
+        self.view.scroll_to_end()
         return True
 
     def abandon(self) -> None:
@@ -280,8 +280,7 @@ class AskPanel(QWidget):
         self.set_busy(True)
         self._timer.start()
         self.render()
-        bar = self.view.verticalScrollBar()
-        bar.setValue(bar.maximum())  # to the new question, wherever the view was
+        self.view.scroll_to_end()  # to the new question, wherever the view was
         task.start()
 
     def _stop(self) -> None:
@@ -329,7 +328,7 @@ class AskPanel(QWidget):
         self.task = None
         self._timer.stop()
         self.set_busy(False)
-        self.render(stick=True)
+        self.render(follow=True)
         self.input.setFocus()
 
     def _on_link(self, url: str) -> None:
@@ -386,14 +385,16 @@ class AskPanel(QWidget):
 
     def _render_if_dirty(self) -> None:
         if self._dirty:
-            self.render(stick=True)
+            self.render()
 
     def _rerender_all(self) -> None:
         for turn in self.turns:
             turn.html = ""
         self.render()
 
-    def render(self, stick: bool = False) -> None:
+    def render(self, follow: bool = False) -> None:
+        """Show the chat as it is now. The view follows an answer as it streams in, and with
+        `follow`, unless the user has scrolled away from the end."""
         self._dirty = False
         theme = self.main.theme
         if not self.turns:
@@ -408,7 +409,8 @@ class AskPanel(QWidget):
             if turn.done:
                 turn.html = html
             parts.append(html)
-        self.view.set_html_keep_scroll(_page(theme, "".join(parts)), stick_to_bottom=stick)
+        *earlier, last = parts
+        self.view.set_parts(_page(theme, "".join(earlier)), _page(theme, last), follow or self.task is not None)
 
     def _welcome(self) -> str:
         theme = self.main.theme

@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QPalette,
     QPixmap,
     QSyntaxHighlighter,
+    QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
     QTextFormat,
@@ -260,6 +261,13 @@ class Browser(QTextBrowser):
         self.setOpenExternalLinks(False)
         self.document().setDocumentMargin(12)
         self.anchorClicked.connect(self._clicked)
+        self.following = False  # whether the view stays at the end as text is added there
+        self._kept: str | None = None  # the part set_parts last showed above the changing one
+        self._last_start = 0
+        self._last_formats = (QTextBlockFormat(), QTextCharFormat())
+        bar = self.verticalScrollBar()
+        bar.actionTriggered.connect(self._scrolled)
+        bar.rangeChanged.connect(lambda _low, high: bar.setValue(high) if self.following else None)
 
     def _clicked(self, url: QUrl) -> None:
         if url.scheme() in ("http", "https"):
@@ -267,9 +275,56 @@ class Browser(QTextBrowser):
         else:
             self.link.emit(url.toString())
 
-    def set_html_keep_scroll(self, html: str, stick_to_bottom: bool = False) -> None:
+    def setHtml(self, html: str) -> None:  # noqa: N802
+        self.following, self._kept = False, None
+        super().setHtml(html)
+
+    def set_parts(self, kept: str, last: str, follow: bool = False) -> None:
+        """Show `kept` with `last` below it. While only `last` changes, as when an answer
+        streams in, only that is replaced, which is quick however long the rest is.
+
+        With `follow`, a view that is at the end stays there, until the user scrolls up.
+        Otherwise it stays where it is."""
         bar = self.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 40
         position = bar.value()
-        self.setHtml(html)
-        bar.setValue(bar.maximum() if (stick_to_bottom and at_bottom) else position)
+        follow = follow and self.following
+        self.following = False  # while the document changes
+        cursor = QTextCursor(self.document())
+        if kept != self._kept:
+            super().setHtml(kept)
+            self._kept = kept
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self._last_start = cursor.position()
+            self._last_formats = cursor.blockFormat(), cursor.blockCharFormat()
+        cursor.setPosition(self._last_start)
+        cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+        cursor.beginEditBlock()
+        cursor.removeSelectedText()
+        # The line `last` starts on takes on the margins of what was there, so they'd add up.
+        cursor.setBlockFormat(self._last_formats[0])
+        cursor.setBlockCharFormat(self._last_formats[1])
+        cursor.insertHtml(last)
+        cursor.endEditBlock()
+        if follow:
+            self.scroll_to_end()
+        else:
+            self._finish_layout()
+            bar.setValue(position)
+
+    def scroll_to_end(self) -> None:
+        """Go to the end, and stay there as text is added by set_parts."""
+        self._finish_layout()
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.following = True
+
+    def _finish_layout(self) -> None:
+        """Qt lays out a long document in the background, and until then the scroll bar goes by
+        an estimate that can be off by whole pages. Finish that now, and set the real range."""
+        height = self.document().documentLayout().documentSize().toSize().height()
+        self.verticalScrollBar().setMaximum(max(0, height - self.viewport().height()))
+
+    def _scrolled(self, _action: int) -> None:
+        """The user scrolled: stop following, or start again at the end."""
+        bar = self.verticalScrollBar()
+        self.following = bar.sliderPosition() >= bar.maximum() - 4
